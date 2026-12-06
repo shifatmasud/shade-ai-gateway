@@ -1,72 +1,75 @@
 # Shade AI Gateway
 
-A 100% Cloudflare-native, OpenAI-compatible gateway for a private pool of Google AI Studio API keys.
+A 100% Cloudflare-native, multi-user BYOK OpenAI-compatible gateway for Google AI Studio (Gemini) API key pools.
 
-Chat completions are proxied to Google's OpenAI-compatible Gemini endpoint (`https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`) with lightweight Gemini compatibility shims (`prompt_cache_key` stripping, empty assistant tool-call content cleanup, SSE `finish_reason` normalization, and non-blocking `thought_signature` caching). All gateway state lives inside a single **Cloudflare SQLite-backed Durable Object (`GatewayState`)**—zero external databases or Redis tokens required.
+Chat completions are proxied to Google's OpenAI-compatible Gemini endpoint (`https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`) with lightweight Gemini compatibility shims (`prompt_cache_key` stripping, empty assistant tool-call content cleanup, SSE `finish_reason` normalization, and non-blocking `thought_signature` caching). Each user's state lives in their own isolated **Cloudflare SQLite-backed Durable Object (`GatewayState`)**—zero external databases or Redis required.
 
 ## Architecture
 
-- **`src/index.js`** — Worker entrypoint (`fetch(request, env, ctx)`), CORS, client auth, route dispatch, and selective static asset handling.
-- **`src/state/gateway-state.js`** — SQLite-backed Durable Object (`GatewayState`) with separate tables for encrypted provider keys, per-`(key, model)` cooldowns, dead-key quarantines, a single global TTL-cached model catalog, batched thought signatures, admin sessions, and PIN brute-force rate limits.
-- **`src/providers/gemini.js`** — Isolated Gemini OpenAI-compatibility layer (request normalization, non-blocking SSE transformer, error classifier, and model discovery).
-- **`src/chat.js`** — Single-hop DO planning, in-flight-aware rotating key selection, idle-reset streaming timeouts, and `ctx.waitUntil()` background signature persistence.
-- **`src/models.js`** — Global model catalog with 30-minute TTL and stale-while-revalidate refresh via `ctx.waitUntil()`.
-- **`src/admin.js`** — PIN-based manager login (`HttpOnly; Secure; SameSite=Strict` cookie sessions), brute-force lockout, and key-pool CRUD.
+- **`src/index.js`** — Worker entrypoint (`fetch(request, env, ctx)`), CORS, multi-tenant client auth dispatch, and selective static asset handling.
+- **`src/auth.js`** — Pure Web Crypto Google OAuth 2.0 + PKCE (`S256`), AES-GCM encrypted state cookies, per-user tenant routing (`OWNER_EMAIL` → `default` DO, all other verified Google users → `u_<24-hex>` DO), and per-user gateway keys (`sk-shade-<tenant>.<secret>`).
+- **`src/state/gateway-state.js`** — SQLite-backed Durable Object (`GatewayState`) storing encrypted provider keys, per-`(key, model)` cooldowns, whole-key quarantines, a TTL-cached model catalog, batched thought signatures, sessions, and PIN brute-force rate limits.
+- **`src/providers/gemini.js`** — Isolated Gemini OpenAI-compatibility layer (request normalization, non-blocking SSE transformer, quota/billing/auth error classifier, and model discovery).
+- **`src/chat.js`** — Single-hop DO auth + planning, in-flight-aware rotating key selection, idle-reset streaming timeouts, and `ctx.waitUntil()` background signature persistence.
+- **`src/models.js`** — Per-tenant model catalog with 30-minute TTL and stale-while-revalidate refresh via `ctx.waitUntil()`.
+- **`src/admin.js`** — Multi-tenant dashboard API (Google session cookies + optional owner PIN fallback), gateway key regeneration, and key-pool CRUD.
 - **`src/http.js`** — AES-GCM encryption with cached `CryptoKey` and `PROVIDER_ENCRYPTION_KEY_PREVIOUS` rotation fallback, timing-safe auth checks, and cached SSRF host validation.
 
 ## Client configuration
 
-Use one base URL in your app:
+Use one base URL in any OpenAI-compatible client:
 
 ```js
 baseURL: "https://shade-ai-gateway.shifatmasud.workers.dev/v1",
 apiKey: "YOUR_SHADE_API_KEY"
 ```
 
-Every `/v1/*` request requires `GATEWAY_API_KEY` in `Authorization: Bearer`. Use a model ID returned by `GET /v1/models` (for example, `gemini-2.5-flash`). Provider keys stay encrypted server-side.
+- Every Google user receives their own personal gateway key (`sk-shade-u_...`) that routes strictly to their own isolated Gemini key pool and can be regenerated anytime from the dashboard.
+- The owner workspace (`OWNER_EMAIL`) continues to support the `GATEWAY_API_KEY` Worker secret.
+- Provider keys stay AES-GCM encrypted server-side and are never returned to the browser.
 
-## Manager (PIN login)
+## Sign-in (Google OAuth BYOK + optional owner PIN)
 
-The manager is served at `/`. Sign in using the `ADMIN_PIN` Worker secret:
-
-- `POST /admin/login` validates the PIN in constant time and issues a 12-hour `HttpOnly; Secure; SameSite=Strict` session cookie (`shade_session`) stored as a SHA-256 hash inside `GatewayState`.
-- Failed PIN attempts are enforced atomically in `GatewayState`: per-IP escalating lockout after 5 failures (1m → 5m → 15m → 1h) plus a global burst lockout after 15 failures in 15 minutes.
-- `POST /admin/logout` revokes the server-side session and clears the cookie.
-- Upstream provider keys are encrypted with AES-GCM before being saved to SQLite and are never returned to the browser.
+- **Continue with Google** (`GET /auth/google` → `GET /auth/google/callback`): pure Web Crypto OAuth 2.0 Authorization Code + PKCE (`S256`), verifying `email_verified === true` and issuing a 7-day `HttpOnly; Secure; SameSite=Lax` session cookie (`shade_session`).
+- **Owner PIN fallback** (`POST /admin/login`): validates `ADMIN_PIN` in constant time with atomic per-IP and global brute-force lockouts inside the `default` Durable Object.
+- **Optional allowlist**: leave `ALLOWED_EMAILS` unset (or `*`) for open BYOK, or set a comma-separated list of emails to restrict sign-in.
 
 ## Key rotation & failover
 
 - Eligible keys are selected by lowest active in-flight count, breaking ties with an atomic rotating counter.
-- An upstream `429` (or explicit quota `403`) cools down only that **`(key, model)`** pair using `Retry-After` (1–60 minutes), so a rate-limited Pro model does not block Flash on the same key.
-- An upstream `401` or invalid/revoked key `403` quarantines that key and automatically fails over to the next healthy key; quarantined or cooling keys can be restored anytime via the dashboard `Reset` action.
+- An upstream **`429`** (or quota/rate-limit `403`) cools down only that **`(key, model)`** pair using `Retry-After` (1–60 minutes) and automatically rotates to another key.
+- An upstream **`402`** or billing/credit/spending-limit `403` immediately quarantines that key (`billing_exhausted`) and automatically fails over to the next fresh key.
+- An upstream **`401`** or invalid/revoked key `403` quarantines that key (`auth_invalid`) and automatically fails over; quarantined or cooling keys can be restored anytime via the dashboard `Reset` button.
 - Ambiguous network errors, timeouts, and generic `5xx` responses are never retried to avoid duplicate model spend.
 
 ## Endpoints
 
 - `GET /health` — gateway and Durable Object SQLite health.
-- `GET /v1/models` — globally cached model list (SWR); requires `GATEWAY_API_KEY`.
-- `POST /v1/chat/completions` — OpenAI-compatible chat completions; requires `GATEWAY_API_KEY`.
-- `POST /admin/login` / `POST /admin/logout` — PIN session lifecycle.
-- `GET|PUT /admin/settings` — manager settings & key-pool status.
+- `GET /auth/config` — enabled sign-in methods (`googleEnabled`, `pinEnabled`, `multiTenant`).
+- `GET /auth/google` / `GET /auth/google/callback` — Google OAuth 2.0 + PKCE flow.
+- `GET /v1/models` — cached model list (SWR); requires a valid gateway API key.
+- `POST /v1/chat/completions` — OpenAI-compatible chat completions; requires a valid gateway API key.
+- `POST /admin/login` / `POST /admin/logout` — PIN login & session logout.
+- `GET|PUT /admin/settings`, `POST /admin/gateway-key/rotate` — workspace settings & personal key rotation.
 - `POST /admin/keys`, `DELETE /admin/keys/:id`, `POST /admin/keys/:id/reset` — key-pool management.
-- `POST /admin/models/refresh` — manually refresh the global model catalog.
+- `POST /admin/models/refresh` — manually refresh the model catalog.
 
 ## Cloudflare configuration
 
 Required Worker secrets:
-- `ADMIN_PIN` — admin login PIN (4–64 characters; use at least 6–8 digits/characters). Keep it different from `GATEWAY_API_KEY` and `PROVIDER_ENCRYPTION_KEY`.
 - `PROVIDER_ENCRYPTION_KEY` — stable random encryption secret (at least 32 characters).
-- `GATEWAY_API_KEY` — shared client API key (at least 32 characters).
+- `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` — Google Cloud OAuth 2.0 Web Client credentials (Authorized redirect URI: `https://<your-worker-domain>/auth/google/callback`).
+- `GATEWAY_API_KEY` — owner client API key (at least 32 characters).
 
-Optional Worker secrets:
-- `PROVIDER_ENCRYPTION_KEY_PREVIOUS` — previous encryption secret to allow zero-downtime key rotation.
-- `ADMIN_SECRET` — optional 32+ char bearer token for headless automation against `/admin/*`.
+Optional Worker secrets & variables:
+- `ADMIN_PIN` — owner PIN fallback (4–64 characters).
+- `OWNER_EMAIL` — Google email mapped to the `default` workspace (preserves existing keys & `GATEWAY_API_KEY`).
+- `ALLOWED_EMAILS` — optional comma-separated allowlist (`*` or unset = anyone can sign in with Google).
+- `PROVIDER_ENCRYPTION_KEY_PREVIOUS` — previous encryption secret for zero-downtime encryption rotation.
+- `ADMIN_SECRET` — optional 32+ char bearer token for headless owner automation against `/admin/*`.
+- `PROVIDER_TIMEOUT_MS` (default `120000`) & `ALLOWED_ORIGINS` (default `*`).
 
-Worker variables:
-- `PROVIDER_TIMEOUT_MS` (default `120000`) — maximum wait for upstream headers or idle time between stream chunks (reset on every chunk).
-- `ALLOWED_ORIGINS` (default `*`)
-
-Deploy directly with Wrangler (Durable Object SQLite migration is declared in `wrangler.toml`):
+Deploy directly with Wrangler:
 
 ```sh
 npm run build

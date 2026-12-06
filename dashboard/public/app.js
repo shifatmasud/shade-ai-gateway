@@ -11,16 +11,35 @@
   $('#codeUrl').textContent = clientUrl;
   let keys = [];
   let clientApiKey = '';
+  let authConfig = { googleEnabled: false, pinEnabled: true };
   let busy = false;
 
-  // Strip any legacy #manage= hash from browser history if visited via an old bookmark.
+  const AUTH_ERROR_MESSAGES = {
+    cancelled: 'Google sign-in was cancelled.',
+    invalid_state: 'Sign-in expired. Please try again.',
+    token_exchange_failed: 'Could not complete Google sign-in. Please try again.',
+    profile_failed: 'Could not read your Google profile. Please try again.',
+    unverified_email: 'A verified Google email address is required.',
+    not_allowed: 'This Google account is not on the allowlist for this gateway.',
+    not_configured: 'Google Sign-In is not configured on this server.',
+    session_failed: 'Could not start your session. Please try again.',
+  };
+
+  // Strip any legacy #manage= hash or ?auth_error= query after reading it.
   if (location.hash.includes('manage=')) {
     history.replaceState(null, '', location.pathname + location.search);
+  }
+  const initialParams = new URLSearchParams(location.search);
+  const initialAuthError = initialParams.get('auth_error');
+  if (initialAuthError) {
+    initialParams.delete('auth_error');
+    const cleanQuery = initialParams.toString();
+    history.replaceState(null, '', location.pathname + (cleanQuery ? `?${cleanQuery}` : ''));
   }
 
   function status(connected) {
     statusDot.classList.toggle('good', connected);
-    statusText.textContent = connected ? 'Connected' : 'Locked';
+    statusText.textContent = connected ? 'Connected' : 'Signed out';
   }
   function say(text, kind = '') { message.textContent = text; message.className = `message ${kind}`; }
   function sayLock(text, kind = '') { lockMessage.textContent = text; lockMessage.className = `message ${kind}`; }
@@ -38,19 +57,55 @@
     if (!button) return;
     button.querySelectorAll('.ir-a, .ir-b').forEach(node => { node.textContent = label; });
   }
-  function applyClientKey(value) {
+  function applyAuthConfig() {
+    const googleWrap = $('#googleLoginWrap');
+    const pinWrap = $('#pinLoginWrap');
+    const pinToggleWrap = $('#pinToggleWrap');
+    const heading = $('#loginHeading');
+    const badge = $('#loginBadge');
+
+    if (authConfig.googleEnabled) {
+      googleWrap.hidden = false;
+      heading.textContent = 'Sign in';
+      badge.textContent = 'GOOGLE / BYOK';
+      pinToggleWrap.hidden = !authConfig.pinEnabled;
+      pinWrap.hidden = true;
+    } else {
+      googleWrap.hidden = true;
+      pinToggleWrap.hidden = true;
+      pinWrap.hidden = !authConfig.pinEnabled;
+      heading.textContent = 'Sign in with PIN';
+      badge.textContent = 'SESSION COOKIE';
+    }
+  }
+  function applyClientKey(value, { canRotate = false, source = 'env' } = {}) {
     clientApiKey = typeof value === 'string' && value.length >= 32 ? value : '';
     const field = $('#clientApiKey');
     const configured = Boolean(clientApiKey);
     field.value = clientApiKey;
     field.type = 'password';
-    field.placeholder = configured ? '' : 'GATEWAY_API_KEY is not configured';
+    field.placeholder = configured ? '' : 'Gateway API key is not configured';
     $('#clientKeyStatus').textContent = configured ? 'CONFIGURED' : 'NOT CONFIGURED';
     $('#toggleClientKey').disabled = !configured;
     $('#copyClientKey').disabled = !configured;
+    $('#rotateClientKey').hidden = !canRotate;
+    $('#rotateClientKey').disabled = !canRotate;
     $('#toggleClientKey').setAttribute('aria-pressed', 'false');
     setButtonLabel($('#toggleClientKey'), 'Show');
     setButtonLabel($('#copyClientKey'), 'Copy key');
+    $('#clientKeyNote').textContent = source === 'tenant'
+      ? 'Personal gateway key for your isolated workspace. Regenerate anytime to revoke the previous key.'
+      : 'Loaded from your Worker secret after authentication. The public client page never receives this value.';
+  }
+  function applyUser(user) {
+    const badge = $('#userBadge');
+    if (user?.email) {
+      badge.textContent = user.email;
+      badge.hidden = false;
+    } else {
+      badge.textContent = '';
+      badge.hidden = true;
+    }
   }
   async function api(path, options = {}) {
     const headers = new Headers(options.headers || {});
@@ -67,7 +122,7 @@
   function renderKeys() {
     $('#keyCount').textContent = `${keys.length} key${keys.length === 1 ? '' : 's'}`;
     const root = $('#keys');
-    if (!keys.length) { root.innerHTML = '<div class="empty">No keys yet</div>'; return; }
+    if (!keys.length) { root.innerHTML = '<div class="empty">No keys yet — add one or more Google AI Studio keys below</div>'; return; }
     root.innerHTML = keys.map((key, index) => {
       const id = escapeHTML(key.id);
       const isQuarantined = key.status === 'quarantined';
@@ -87,6 +142,7 @@
   }
   function showLocked(notice = '', kind = '') {
     applyClientKey('');
+    applyUser(null);
     keys = [];
     manager.hidden = true;
     locked.hidden = false;
@@ -94,11 +150,27 @@
     say('');
     sayLock(notice, kind);
   }
-  async function load({ silentAuthError = false } = {}) {
+  async function loadAuthConfig() {
+    try {
+      const cfg = await api('/auth/config');
+      authConfig = {
+        googleEnabled: Boolean(cfg.googleEnabled),
+        pinEnabled: Boolean(cfg.pinEnabled),
+      };
+    } catch {
+      authConfig = { googleEnabled: false, pinEnabled: true };
+    }
+    applyAuthConfig();
+  }
+  async function load({ silentAuthError = false, initialNotice = '' } = {}) {
     try {
       const data = await api('/admin/settings');
       $('#baseUrl').value = data.baseUrl;
-      applyClientKey(data.clientApiKey);
+      applyClientKey(data.clientApiKey, {
+        canRotate: Boolean(data.canRotateClientKey),
+        source: data.clientApiKeySource || 'env',
+      });
+      applyUser(data.user || null);
       keys = data.keys || [];
       renderKeys();
       manager.hidden = false;
@@ -106,16 +178,31 @@
       sayLock('');
       status(true);
     } catch (error) {
-      showLocked(silentAuthError && error.status === 401 ? '' : error.message, silentAuthError && error.status === 401 ? '' : 'error');
+      if (initialNotice) {
+        showLocked(initialNotice, 'error');
+      } else {
+        showLocked(
+          silentAuthError && error.status === 401 ? '' : error.message,
+          silentAuthError && error.status === 401 ? '' : 'error',
+        );
+      }
     }
   }
+
+  $('#togglePinLogin').addEventListener('click', () => {
+    const pinWrap = $('#pinLoginWrap');
+    const opening = pinWrap.hidden;
+    pinWrap.hidden = !opening;
+    $('#togglePinLogin').textContent = opening ? 'Hide owner PIN' : 'Use owner PIN instead';
+    if (opening) $('#adminPin').focus();
+  });
 
   $('#loginForm').addEventListener('submit', async event => {
     event.preventDefault();
     if (busy) return;
     const input = $('#adminPin');
     const pin = input.value.trim();
-    if (!pin) { sayLock('Enter your admin PIN.', 'error'); return; }
+    if (!pin) { sayLock('Enter your owner PIN.', 'error'); return; }
     busy = true;
     $('#unlockBtn').disabled = true;
     sayLock('Signing in…');
@@ -144,7 +231,6 @@
       busy = false;
       $('#logoutBtn').disabled = false;
       showLocked('Signed out.', 'success');
-      $('#adminPin').focus();
     }
   });
 
@@ -155,6 +241,23 @@
     field.type = revealed ? 'text' : 'password';
     $('#toggleClientKey').setAttribute('aria-pressed', String(revealed));
     setButtonLabel($('#toggleClientKey'), revealed ? 'Hide' : 'Show');
+  });
+  $('#rotateClientKey').addEventListener('click', async () => {
+    if (busy) return;
+    busy = true;
+    $('#rotateClientKey').disabled = true;
+    say('Regenerating gateway key…');
+    try {
+      const result = await api('/admin/gateway-key/rotate', { method: 'POST' });
+      applyClientKey(result.clientApiKey, { canRotate: true, source: 'tenant' });
+      say('New gateway key generated. Your previous key is now revoked.', 'success');
+    } catch (error) {
+      if (error.status === 401) showLocked('Session expired. Sign in again.', 'error');
+      else say(error.message, 'error');
+    } finally {
+      busy = false;
+      $('#rotateClientKey').disabled = false;
+    }
   });
   $('#copyClientKey').addEventListener('click', async () => {
     if (!clientApiKey) return;
@@ -226,5 +329,9 @@
     } catch { setButtonLabel(button, 'Select URL'); }
   });
 
-  load({ silentAuthError: true });
+  (async () => {
+    await loadAuthConfig();
+    const notice = initialAuthError ? (AUTH_ERROR_MESSAGES[initialAuthError] || 'Sign-in failed. Please try again.') : '';
+    await load({ silentAuthError: true, initialNotice: notice });
+  })();
 })();

@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="light">
   <title>Shade · AI Gateway</title>
   <link rel="icon" type="image/svg+xml" href="/brand/favicon.svg">
-  <script type="module" crossorigin src="/assets/index-Cgcx7Zww.js"></script>
-  <link rel="stylesheet" crossorigin href="/assets/index-BxfABR_W.css">
+  <script type="module" crossorigin src="/assets/index-k9YCFos0.js"></script>
+  <link rel="stylesheet" crossorigin href="/assets/index-DX5C2Ewu.css">
 </head>
 <body>
   <main class="shell">
@@ -22,14 +22,15 @@
       <p class="lede">One endpoint. Automatic key rotation.</p>
     </section>
     <section class="panel" id="managerPanel" hidden>
-      <div class="section-head"><div><p class="eyebrow">CLIENT ACCESS</p><h2>Gateway API key</h2></div><div class="manager-actions"><span id="clientKeyStatus" class="pill green">CONFIGURED</span><button id="logoutBtn" type="button" class="surface-button surface-button--light surface-button--compact" data-surface-button data-ink-kind="sound"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Sign out</span><span class="ir-b" aria-hidden="true">Sign out</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Sign out</span><span class="ir-b" aria-hidden="true">Sign out</span></span></span></span></button></div></div>
+      <div class="section-head"><div><p class="eyebrow">CLIENT ACCESS</p><h2>Gateway API key</h2></div><div class="manager-actions"><span id="userBadge" class="pill" hidden></span><span id="clientKeyStatus" class="pill green">CONFIGURED</span><button id="logoutBtn" type="button" class="surface-button surface-button--light surface-button--compact" data-surface-button data-ink-kind="sound"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Sign out</span><span class="ir-b" aria-hidden="true">Sign out</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Sign out</span><span class="ir-b" aria-hidden="true">Sign out</span></span></span></span></button></div></div>
       <label for="clientApiKey">SHADE CLIENT BEARER KEY</label>
       <div class="input-row client-key-row">
-        <input id="clientApiKey" type="password" readonly autocomplete="off" spellcheck="false" placeholder="GATEWAY_API_KEY is not configured" aria-label="Shade client API key">
+        <input id="clientApiKey" type="password" readonly autocomplete="off" spellcheck="false" placeholder="Gateway API key is not configured" aria-label="Shade client API key">
         <button id="toggleClientKey" type="button" class="surface-button surface-button--light" data-surface-button data-ink-kind="sound" aria-pressed="false"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Show</span><span class="ir-b" aria-hidden="true">Show</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Show</span><span class="ir-b" aria-hidden="true">Show</span></span></span></span></button>
+        <button id="rotateClientKey" type="button" class="surface-button surface-button--light" data-surface-button data-ink-kind="sound" hidden><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Regenerate</span><span class="ir-b" aria-hidden="true">Regenerate</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Regenerate</span><span class="ir-b" aria-hidden="true">Regenerate</span></span></span></span></button>
         <button id="copyClientKey" type="button" class="surface-button surface-button--dark" data-surface-button data-ink-kind="cta"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Copy key</span><span class="ir-b" aria-hidden="true">Copy key</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Copy key</span><span class="ir-b" aria-hidden="true">Copy key</span></span></span></span></button>
       </div>
-      <p class="small-note">Loaded from the Worker secret after manager authentication. The public client page never receives this value.</p>
+      <p id="clientKeyNote" class="small-note">Loaded after authentication. Your keys and usage stay isolated to your account.</p>
       <div class="divider"></div>
       <div class="section-head"><div><p class="eyebrow">UPSTREAM</p><h2>Base URL</h2></div><span class="pill">ONE URL</span></div>
       <label for="baseUrl">UPSTREAM BASE URL</label>
@@ -40,19 +41,28 @@
       <div id="keys" class="keys"></div>
       <div class="add-key">
         <label for="newKey">ADD API KEY</label>
-        <div class="input-row"><input id="newKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="API key"><button id="addKey" type="button" class="surface-button surface-button--dark" data-surface-button data-ink-kind="cta"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Add key</span><span class="ir-b" aria-hidden="true">Add key</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Add key</span><span class="ir-b" aria-hidden="true">Add key</span></span></span></span></button></div>
+        <div class="input-row"><input id="newKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Google AI Studio API key"><button id="addKey" type="button" class="surface-button surface-button--dark" data-surface-button data-ink-kind="cta"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Add key</span><span class="ir-b" aria-hidden="true">Add key</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Add key</span><span class="ir-b" aria-hidden="true">Add key</span></span></span></span></button></div>
       </div>
       <p id="message" class="message" role="status"></p>
     </section>
     <section class="panel locked" id="lockedPanel" hidden>
-      <div class="section-head"><div><p class="eyebrow">MANAGER</p><h2>Sign in with PIN</h2></div><span class="pill">SESSION COOKIE</span></div>
-      <form id="loginForm" autocomplete="off">
-        <label for="adminPin">ADMIN PIN</label>
-        <div class="input-row">
-          <input id="adminPin" type="password" inputmode="numeric" autocomplete="current-password" spellcheck="false" placeholder="Enter PIN" aria-label="Admin PIN" required>
-          <button id="unlockBtn" type="submit" class="surface-button surface-button--dark" data-surface-button data-ink-kind="cta"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Unlock</span><span class="ir-b" aria-hidden="true">Unlock</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Unlock</span><span class="ir-b" aria-hidden="true">Unlock</span></span></span></span></button>
+      <div class="section-head"><div><p class="eyebrow">WORKSPACE</p><h2 id="loginHeading">Sign in</h2></div><span class="pill" id="loginBadge">GOOGLE / BYOK</span></div>
+      <div id="googleLoginWrap" class="oauth-wrap" hidden>
+        <p class="oauth-copy">Sign in with Google to get your own isolated gateway API key and encrypted Gemini key pool.</p>
+        <a id="googleLoginBtn" href="/auth/google" class="surface-button surface-button--dark google-btn" data-surface-button data-ink-kind="cta"><span class="surface-button__label ink-par"><span class="google-btn__content"><svg class="google-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M21.8 12.23c0-.72-.06-1.41-.18-2.08H12v3.93h5.5a4.7 4.7 0 0 1-2.04 3.09v2.57h3.3c1.93-1.78 3.04-4.4 3.04-7.51Z"/><path fill="currentColor" d="M12 22c2.76 0 5.07-.91 6.76-2.46l-3.3-2.57c-.91.61-2.08.97-3.46.97-2.66 0-4.91-1.8-5.72-4.21H2.87v2.65A10.22 10.22 0 0 0 12 22Z"/><path fill="currentColor" d="M6.28 13.73a6.13 6.13 0 0 1 0-3.46V7.62H2.87a10.22 10.22 0 0 0 0 8.76l3.41-2.65Z"/><path fill="currentColor" d="M12 6.06c1.5 0 2.85.52 3.91 1.53l2.93-2.93C17.06 2.99 14.76 2 12 2A10.22 10.22 0 0 0 2.87 7.62l3.41 2.65c.81-2.41 3.06-4.21 5.72-4.21Z"/></svg><span class="ir"><span class="ir-a">Continue with Google</span><span class="ir-b" aria-hidden="true">Continue with Google</span></span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="google-btn__content"><svg class="google-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M21.8 12.23c0-.72-.06-1.41-.18-2.08H12v3.93h5.5a4.7 4.7 0 0 1-2.04 3.09v2.57h3.3c1.93-1.78 3.04-4.4 3.04-7.51Z"/><path fill="currentColor" d="M12 22c2.76 0 5.07-.91 6.76-2.46l-3.3-2.57c-.91.61-2.08.97-3.46.97-2.66 0-4.91-1.8-5.72-4.21H2.87v2.65A10.22 10.22 0 0 0 12 22Z"/><path fill="currentColor" d="M6.28 13.73a6.13 6.13 0 0 1 0-3.46V7.62H2.87a10.22 10.22 0 0 0 0 8.76l3.41-2.65Z"/><path fill="currentColor" d="M12 6.06c1.5 0 2.85.52 3.91 1.53l2.93-2.93C17.06 2.99 14.76 2 12 2A10.22 10.22 0 0 0 2.87 7.62l3.41 2.65c.81-2.41 3.06-4.21 5.72-4.21Z"/></svg><span class="ir"><span class="ir-a">Continue with Google</span><span class="ir-b" aria-hidden="true">Continue with Google</span></span></span></span></span></a>
+        <div id="pinToggleWrap" class="pin-toggle-wrap" hidden>
+          <button id="togglePinLogin" type="button" class="text-toggle">Use owner PIN instead</button>
         </div>
-      </form>
+      </div>
+      <div id="pinLoginWrap" hidden>
+        <form id="loginForm" autocomplete="off">
+          <label for="adminPin">OWNER PIN</label>
+          <div class="input-row">
+            <input id="adminPin" type="password" inputmode="numeric" autocomplete="current-password" spellcheck="false" placeholder="Enter PIN" aria-label="Owner PIN" required>
+            <button id="unlockBtn" type="submit" class="surface-button surface-button--dark" data-surface-button data-ink-kind="cta"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Unlock</span><span class="ir-b" aria-hidden="true">Unlock</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Unlock</span><span class="ir-b" aria-hidden="true">Unlock</span></span></span></span></button>
+          </div>
+        </form>
+      </div>
       <p id="lockMessage" class="message" role="status"></p>
     </section>
     <section class="panel client-panel">

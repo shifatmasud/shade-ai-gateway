@@ -1,9 +1,10 @@
-import { json, error, timingSafeEqual, validateBaseUrl } from "./http.js";
+import { json, error, validateBaseUrl } from "./http.js";
 import { GatewayState, stateRequest } from "./state/gateway-state.js";
+import { authRoutes, resolveClientAuth } from "./auth.js";
 import { adminRoutes } from "./admin.js";
 import { handleModels } from "./models.js";
 import { handleChat } from "./chat.js";
-import { isQuotaFailure, isAuthFailure, retryAfterSeconds, classifyUpstreamError } from "./providers/gemini.js";
+import { isQuotaFailure, isBillingFailure, isAuthFailure, retryAfterSeconds, classifyUpstreamError } from "./providers/gemini.js";
 
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -30,21 +31,6 @@ function withCors(response, request, env, extra = {}) {
   return new Response(response.body, { status: response.status, headers });
 }
 
-async function isClientAuthorized(request, env) {
-  const secret = env.GATEWAY_API_KEY;
-  if (
-    typeof secret !== "string" ||
-    secret.length < 32 ||
-    secret === env.ADMIN_PIN ||
-    secret === env.ADMIN_SECRET ||
-    secret === env.PROVIDER_ENCRYPTION_KEY
-  ) {
-    return null;
-  }
-  const received = request.headers.get("Authorization") || "";
-  return timingSafeEqual(received, `Bearer ${secret}`);
-}
-
 async function health(env) {
   try {
     const result = await stateRequest(env, "/health");
@@ -60,7 +46,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
-      if (url.pathname.startsWith("/admin")) {
+      if (url.pathname.startsWith("/admin") || url.pathname.startsWith("/auth")) {
         return new Response(null, { status: 204, headers: { "cache-control": "no-store", vary: "Origin" } });
       }
       return new Response(null, { status: 204, headers: cors(request, env) });
@@ -70,31 +56,49 @@ export default {
       return health(env);
     }
 
+    if (url.pathname.startsWith("/auth/")) {
+      return authRoutes(request, env, url);
+    }
+
     if (url.pathname.startsWith("/admin/")) {
       return adminRoutes(request, env, url);
     }
 
+    let clientAuth = null;
     if (url.pathname.startsWith("/v1/")) {
-      const authorized = await isClientAuthorized(request, env);
-      if (authorized === null) {
-        return error("Client API key is not configured correctly.", "configuration_error", 503, cors(request, env));
-      }
-      if (!authorized) {
-        return error("A valid API key is required.", "authentication_error", 401, {
+      clientAuth = await resolveClientAuth(request, env);
+      if (!clientAuth.ok) {
+        const extra = clientAuth.status === 401 ? { "www-authenticate": "Bearer" } : {};
+        return error(clientAuth.message, clientAuth.type, clientAuth.status, {
           ...cors(request, env),
-          "www-authenticate": "Bearer",
+          ...extra,
         });
       }
     }
 
     if (url.pathname === "/v1/models" && request.method === "GET") {
-      return withCors(await handleModels(request, env, ctx), request, env);
+      return withCors(
+        await handleModels(request, env, ctx, {
+          tenantId: clientAuth.tenantId,
+          authTokenHash: clientAuth.preverified ? null : clientAuth.tokenHash,
+        }),
+        request,
+        env,
+      );
     }
 
     if (url.pathname === "/v1/chat/completions" && request.method === "POST") {
-      return withCors(await handleChat(request, env, ctx), request, env, {
+      return withCors(
+        await handleChat(request, env, ctx, {
+          tenantId: clientAuth.tenantId,
+          authTokenHash: clientAuth.preverified ? null : clientAuth.tokenHash,
+        }),
+        request,
+        env,
+        {
         "x-content-type-options": "nosniff",
-      });
+        },
+      );
     }
 
     if (url.pathname.startsWith("/v1/")) {
@@ -120,6 +124,7 @@ export {
   GatewayState,
   validateBaseUrl,
   isQuotaFailure,
+  isBillingFailure,
   isAuthFailure,
   retryAfterSeconds,
   classifyUpstreamError,

@@ -15,19 +15,32 @@ function retryAfterSeconds(value) {
   return Number.isFinite(date) ? Math.max(1, Math.min(3600, Math.ceil((date - Date.now()) / 1000))) : 60;
 }
 
+function isBillingFailure(status, text) {
+  if (status === 402) return true;
+  if (status !== 403) return false;
+  return /(billing|credit|spending.?cap|budget|payment.?required|insufficient.?(funds|credit|balance))/i.test(text || "");
+}
+
 function isQuotaFailure(status, text) {
   if (status === 429) return true;
-  if (status !== 403) return false;
+  if (status !== 403 || isBillingFailure(status, text)) return false;
   return /(quota|resource_exhausted|rate.?limit|billing|exceeded.*(limit|quota)|limit.*exceeded)/i.test(text || "");
 }
 
 function isAuthFailure(status, text) {
   if (status === 401) return true;
-  if (status !== 403 || isQuotaFailure(status, text)) return false;
+  if (status !== 403 || isQuotaFailure(status, text) || isBillingFailure(status, text)) return false;
   return /(api.?key.?(invalid|expired|not.?valid|revoked|suspended)|invalid.?api.?key|unauthenticated|api_key_invalid|key.?expired|key.?revoked)/i.test(text || "");
 }
 
 function classifyUpstreamError(status, detail, headers) {
+  if (isBillingFailure(status, detail)) {
+    return {
+      action: "quarantine",
+      reason: "billing_exhausted",
+      seconds: 3600,
+    };
+  }
   if (isQuotaFailure(status, detail)) {
     return {
       action: "cooldown",
@@ -353,6 +366,7 @@ export {
   normalizeModelId,
   retryAfterSeconds,
   isQuotaFailure,
+  isBillingFailure,
   isAuthFailure,
   classifyUpstreamError,
   thoughtSignatureHash,
