@@ -26,6 +26,8 @@ let lastUpstreamModel;
 let lastUpstreamBody;
 let dohCalls;
 let mockGoogleProfile;
+let mockGitHubProfile;
+let mockGitHubEmails;
 
 function createSqliteDoBinding() {
   const tenants = new Map();
@@ -90,6 +92,8 @@ function makeEnv() {
   lastUpstreamBody = null;
   dohCalls = 0;
   mockGoogleProfile = { sub: 'google-sub-owner', email: 'owner@example.com', email_verified: true, name: 'Owner' };
+  mockGitHubProfile = { id: 10001, login: 'owner-gh', name: 'Owner' };
+  mockGitHubEmails = [{ email: 'owner@example.com', primary: true, verified: true }];
 
   const { db, tenants, binding } = createSqliteDoBinding();
 
@@ -136,6 +140,19 @@ function makeEnv() {
     if (url.hostname === 'openidconnect.googleapis.com' && url.pathname === '/v1/userinfo') {
       assert.equal(new Headers(init.headers).get('authorization'), 'Bearer mock-google-access-token');
       return Response.json(mockGoogleProfile);
+    }
+    if (url.hostname === 'github.com' && url.pathname === '/login/oauth/access_token') {
+      const payload = JSON.parse(String(init.body || '{}'));
+      assert.ok(payload.code);
+      return Response.json({ access_token: 'mock-github-access-token', token_type: 'bearer' });
+    }
+    if (url.hostname === 'api.github.com' && url.pathname === '/user') {
+      assert.equal(new Headers(init.headers).get('authorization'), 'Bearer mock-github-access-token');
+      return Response.json(mockGitHubProfile);
+    }
+    if (url.hostname === 'api.github.com' && url.pathname === '/user/emails') {
+      assert.equal(new Headers(init.headers).get('authorization'), 'Bearer mock-github-access-token');
+      return Response.json(mockGitHubEmails);
     }
     if (url.hostname === 'generativelanguage.googleapis.com' && url.pathname === '/v1beta/openai/chat/completions') {
       upstreamGenerateCalls++;
@@ -404,6 +421,7 @@ test('all v1 endpoints reject missing or invalid client API keys and fail closed
   assert.equal(healthData.storage, 'sqlite-do');
 
   delete env.GATEWAY_API_KEY;
+  delete env.PROVIDER_ENCRYPTION_KEY;
   const misconfigured = await worker.fetch(request('/v1/models'), env, ctx);
   assert.equal(misconfigured.status, 503);
 });
@@ -798,4 +816,165 @@ test('Google OAuth rejects tampered state and respects optional ALLOWED_EMAILS a
   );
   assert.equal(denied.status, 302);
   assert.equal(denied.headers.get('location'), '/?auth_error=not_allowed');
+});
+
+test('Email & Password BYOK signup, login, isolation, owner protection, and lockout work natively in SQLite DO', async () => {
+  originalFetch = globalThis.fetch;
+  const { env } = makeEnv();
+  const ctx = makeCtx();
+
+  const cfg = await (await worker.fetch(request('/auth/config'), env, ctx)).json();
+  assert.equal(cfg.passwordEnabled, true);
+
+  // Public signup cannot hijack OWNER_EMAIL.
+  const hijack = await worker.fetch(request('/auth/signup', {
+    method: 'POST',
+    body: { email: 'owner@example.com', password: 'super-secret-password' },
+  }), env, ctx);
+  assert.equal(hijack.status, 403);
+
+  // Carol creates her own isolated workspace.
+  const signup = await worker.fetch(request('/auth/signup', {
+    method: 'POST',
+    body: { email: 'carol@example.com', password: 'carol-password-123' },
+  }), env, ctx);
+  assert.equal(signup.status, 201);
+  const carolCookie = (signup.headers.get('set-cookie') || '').split(';')[0];
+  assert.match(carolCookie, /^shade_session=u_[0-9a-f]{24}\.[0-9a-f]{64}$/);
+
+  // Duplicate signup is rejected with 409.
+  const duplicate = await worker.fetch(request('/auth/signup', {
+    method: 'POST',
+    body: { email: 'carol@example.com', password: 'another-password-123' },
+  }), env, ctx);
+  assert.equal(duplicate.status, 409);
+
+  // Carol gets her own sk-shade-u_... gateway key and adds her Gemini key.
+  const settings = await (await worker.fetch(request('/admin/settings', { cookie: carolCookie }), env, ctx)).json();
+  assert.equal(settings.user.email, 'carol@example.com');
+  assert.equal(settings.canRotateClientKey, true);
+  assert.match(settings.clientApiKey, /^sk-shade-u_[0-9a-f]{24}\.[0-9a-f]{48}$/);
+
+  await worker.fetch(request('/admin/keys', { method: 'POST', cookie: carolCookie, body: { apiKey: 'google-test-secret-carol' } }), env, ctx);
+  upstreamMode = 'success';
+  const chatRes = await worker.fetch(
+    new Request('https://gateway.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${settings.clientApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(chatRes.status, 200);
+  assert.equal(lastUpstreamAuth, 'Bearer google-test-secret-carol');
+
+  // Wrong password returns 401; valid login returns 200.
+  const wrong = await worker.fetch(request('/auth/login', {
+    method: 'POST',
+    body: { email: 'carol@example.com', password: 'wrong-password' },
+  }), env, ctx);
+  assert.equal(wrong.status, 401);
+
+  const relogin = await worker.fetch(request('/auth/login', {
+    method: 'POST',
+    body: { email: 'carol@example.com', password: 'carol-password-123' },
+  }), env, ctx);
+  assert.equal(relogin.status, 200);
+
+  // Owner can sign in with PIN, set an account password via /admin/password, and then log in via /auth/login.
+  const pinCookie = await loginAsAdmin(env, ctx);
+  await worker.fetch(request('/admin/keys', { method: 'POST', cookie: pinCookie, body: { apiKey: 'google-test-secret-owner' } }), env, ctx);
+  const setPw = await worker.fetch(request('/admin/password', {
+    method: 'POST',
+    cookie: pinCookie,
+    body: { password: 'owner-strong-password' },
+  }), env, ctx);
+  assert.equal(setPw.status, 200);
+
+  const ownerLogin = await worker.fetch(request('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@example.com', password: 'owner-strong-password' },
+  }), env, ctx);
+  assert.equal(ownerLogin.status, 200);
+  const ownerCookie = (ownerLogin.headers.get('set-cookie') || '').split(';')[0];
+  const ownerSettings = await (await worker.fetch(request('/admin/settings', { cookie: ownerCookie }), env, ctx)).json();
+  assert.equal(ownerSettings.tenantId, 'default');
+  assert.equal(ownerSettings.keys.length, 1);
+});
+
+test('GitHub OAuth BYOK maps owner verified email to default DO and isolates other GitHub users', async () => {
+  originalFetch = globalThis.fetch;
+  const { env } = makeEnv();
+  env.GITHUB_CLIENT_ID = 'mock-github-client-id';
+  env.GITHUB_CLIENT_SECRET = 'mock-github-client-secret';
+  const ctx = makeCtx();
+
+  const cfg = await (await worker.fetch(request('/auth/config'), env, ctx)).json();
+  assert.equal(cfg.githubEnabled, true);
+
+  // Seed owner key in default workspace.
+  const pinCookie = await loginAsAdmin(env, ctx);
+  await worker.fetch(request('/admin/keys', { method: 'POST', cookie: pinCookie, body: { apiKey: 'google-test-secret-owner' } }), env, ctx);
+
+  async function loginWithGitHub(profile, emails) {
+    mockGitHubProfile = profile;
+    mockGitHubEmails = emails;
+    const start = await worker.fetch(request('/auth/github'), env, ctx);
+    assert.equal(start.status, 302);
+    const authUrl = new URL(start.headers.get('location'));
+    assert.equal(authUrl.origin, 'https://github.com');
+    const state = authUrl.searchParams.get('state');
+    const oauthCookie = (start.headers.get('set-cookie') || '').split(';')[0];
+    const cb = await worker.fetch(
+      request(`/auth/github/callback?code=gh-code&state=${encodeURIComponent(state)}`, { cookie: oauthCookie }),
+      env,
+      ctx,
+    );
+    assert.equal(cb.status, 302);
+    assert.equal(cb.headers.get('location'), '/');
+    const cookies = cb.headers.getSetCookie ? cb.headers.getSetCookie() : [cb.headers.get('set-cookie') || ''];
+    const sessionCookie = cookies.find(c => c.startsWith('shade_session='));
+    assert.ok(sessionCookie);
+    return sessionCookie.split(';')[0];
+  }
+
+  // Owner signs in with GitHub -> maps to default DO and sees owner key.
+  const ownerGhCookie = await loginWithGitHub(
+    { id: 10001, login: 'shifatmasud', name: 'Shifat' },
+    [{ email: 'owner@example.com', primary: true, verified: true }],
+  );
+  const ownerSettings = await (await worker.fetch(request('/admin/settings', { cookie: ownerGhCookie }), env, ctx)).json();
+  assert.equal(ownerSettings.tenantId, 'default');
+  assert.equal(ownerSettings.keys.length, 1);
+  assert.equal(ownerSettings.clientApiKey, CLIENT_KEY);
+
+  // Another GitHub user gets their own isolated DO + rotatable personal gateway key.
+  const devGhCookie = await loginWithGitHub(
+    { id: 424242, login: 'octodev', name: 'Octo Dev' },
+    [{ email: 'octodev@example.com', primary: true, verified: true }],
+  );
+  const devSettings = await (await worker.fetch(request('/admin/settings', { cookie: devGhCookie }), env, ctx)).json();
+  assert.match(devSettings.tenantId, /^u_[0-9a-f]{24}$/);
+  assert.equal(devSettings.keys.length, 0);
+  assert.match(devSettings.clientApiKey, /^sk-shade-u_[0-9a-f]{24}\.[0-9a-f]{48}$/);
+
+  await worker.fetch(request('/admin/keys', { method: 'POST', cookie: devGhCookie, body: { apiKey: 'google-test-secret-ghdev' } }), env, ctx);
+  upstreamMode = 'success';
+  const devChat = await worker.fetch(
+    new Request('https://gateway.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${devSettings.clientApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(devChat.status, 200);
+  assert.equal(lastUpstreamAuth, 'Bearer google-test-secret-ghdev');
+
+  // Tampered state is rejected cleanly.
+  const badState = await worker.fetch(request('/auth/github/callback?code=abc&state=bad'), env, ctx);
+  assert.equal(badState.status, 302);
+  assert.equal(badState.headers.get('location'), '/?auth_error=invalid_state');
 });

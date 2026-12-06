@@ -6,6 +6,7 @@ import {
   DEFAULT_TENANT_ID,
   SESSION_COOKIE,
   randomTokenHex,
+  hashPassword,
   sessionCookieHeader,
   isSameOrigin,
   configuredAdminPin,
@@ -221,6 +222,34 @@ async function adminRoutes(request, env, url) {
       return json({ rotated: true, clientApiKey: generated.apiKey });
     } catch {
       return error("Could not regenerate gateway key.", "service_unavailable", 503);
+    }
+  }
+
+  if (request.method === "POST" && url.pathname === "/admin/password") {
+    let body;
+    try {
+      const raw = await readLimited(request, 4096);
+      if (raw === null) return error("Request body too large.", "invalid_request_error", 413);
+      body = JSON.parse(raw);
+    } catch {
+      return error("Invalid JSON.", "invalid_request_error", 400);
+    }
+    const password = typeof body?.password === "string" ? body.password : "";
+    if (password.length < 8 || password.length > 128) {
+      return error("Password must be between 8 and 128 characters.", "invalid_request_error", 400);
+    }
+    try {
+      const passwordHash = await hashPassword(password);
+      const ownerEmail = tenantId === DEFAULT_TENANT_ID && typeof env?.OWNER_EMAIL === "string" ? env.OWNER_EMAIL : undefined;
+      const saved = await stateRequest(env, "/auth/password", {
+        method: "PUT",
+        body: { passwordHash, ...(ownerEmail ? { email: ownerEmail } : {}) },
+        tenantId,
+      });
+      if (!saved.ok) return error("Could not update password.", "service_unavailable", 503);
+      return json({ saved: true });
+    } catch {
+      return error("Could not update password.", "service_unavailable", 503);
     }
   }
 
