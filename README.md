@@ -7,7 +7,7 @@ Chat completions are proxied to Google's OpenAI-compatible Gemini endpoint (`htt
 ## Architecture
 
 - **`src/index.js`** — Worker entrypoint (`fetch(request, env, ctx)`), CORS, multi-tenant client auth dispatch, and selective static asset handling.
-- **`src/auth.js`** — Pure Web Crypto Google OAuth 2.0 + PKCE (`S256`), AES-GCM encrypted state cookies, per-user tenant routing (`OWNER_EMAIL` → `default` DO, all other verified Google users → `u_<24-hex>` DO), and per-user gateway keys (`sk-shade-<tenant>.<secret>`).
+- **`src/auth.js`** — Cloudflare-native Email & Password auth (PBKDF2-SHA256 100k iterations), GitHub OAuth 2.0, optional Google OAuth 2.0 + PKCE (`S256`), AES-GCM encrypted state cookies, per-user tenant routing (`OWNER_EMAIL` → `default` DO, every other user → isolated `u_<24-hex>` DO), and per-user gateway keys (`sk-shade-<tenant>.<secret>`).
 - **`src/state/gateway-state.js`** — SQLite-backed Durable Object (`GatewayState`) storing encrypted provider keys, per-`(key, model)` cooldowns, whole-key quarantines, a TTL-cached model catalog, batched thought signatures, sessions, and PIN brute-force rate limits.
 - **`src/providers/gemini.js`** — Isolated Gemini OpenAI-compatibility layer (request normalization, non-blocking SSE transformer, quota/billing/auth error classifier, and model discovery).
 - **`src/chat.js`** — Single-hop DO auth + planning, in-flight-aware rotating key selection, idle-reset streaming timeouts, and `ctx.waitUntil()` background signature persistence.
@@ -28,11 +28,9 @@ apiKey: "YOUR_SHADE_API_KEY"
 - The owner workspace (`OWNER_EMAIL`) continues to support the `GATEWAY_API_KEY` Worker secret.
 - Provider keys stay AES-GCM encrypted server-side and are never returned to the browser.
 
-## Sign-in (Google OAuth BYOK + optional owner PIN)
+## Sign-in (Email & Password, GitHub OAuth, optional Google OAuth & owner PIN)
 
-- **Continue with Google** (`GET /auth/google` → `GET /auth/google/callback`): pure Web Crypto OAuth 2.0 Authorization Code + PKCE (`S256`), verifying `email_verified === true` and issuing a 7-day `HttpOnly; Secure; SameSite=Lax` session cookie (`shade_session`).
-- **Owner PIN fallback** (`POST /admin/login`): validates `ADMIN_PIN` in constant time with atomic per-IP and global brute-force lockouts inside the `default` Durable Object.
-- **Optional allowlist**: leave `ALLOWED_EMAILS` unset (or `*`) for open BYOK, or set a comma-separated list of emails to restrict sign-in.
+Every user gets an isolated Cloudflare SQLite Durable Object (`u_<24-hex>`) and a rotatable personal gateway API key (`sk-shade-u_...`). Sign-in supports Cloudflare-native Email & Password (`POST /auth/signup`, `POST /auth/login` using PBKDF2-SHA256 with brute-force lockouts), **Continue with GitHub** (`GET /auth/github` → `GET /auth/github/callback`), optional **Continue with Google** (`GET /auth/google` → `GET /auth/google/callback`), and the owner PIN fallback (`POST /admin/login`). Setting `ALLOWED_EMAILS` restricts sign-up/sign-in to a comma-separated email list; leaving it unset allows open BYOK access while keeping `OWNER_EMAIL` reserved for the workspace owner.
 
 ## Key rotation & failover
 
@@ -56,18 +54,9 @@ apiKey: "YOUR_SHADE_API_KEY"
 
 ## Cloudflare configuration
 
-Required Worker secrets:
-- `PROVIDER_ENCRYPTION_KEY` — stable random encryption secret (at least 32 characters).
-- `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` — Google Cloud OAuth 2.0 Web Client credentials (Authorized redirect URI: `https://<your-worker-domain>/auth/google/callback`).
-- `GATEWAY_API_KEY` — owner client API key (at least 32 characters).
+Required Worker secrets: `PROVIDER_ENCRYPTION_KEY` (32+ char AES-GCM encryption key) and `GATEWAY_API_KEY` (owner client bearer key, 32+ chars).
 
-Optional Worker secrets & variables:
-- `ADMIN_PIN` — owner PIN fallback (4–64 characters).
-- `OWNER_EMAIL` — Google email mapped to the `default` workspace (preserves existing keys & `GATEWAY_API_KEY`).
-- `ALLOWED_EMAILS` — optional comma-separated allowlist (`*` or unset = anyone can sign in with Google).
-- `PROVIDER_ENCRYPTION_KEY_PREVIOUS` — previous encryption secret for zero-downtime encryption rotation.
-- `ADMIN_SECRET` — optional 32+ char bearer token for headless owner automation against `/admin/*`.
-- `PROVIDER_TIMEOUT_MS` (default `120000`) & `ALLOWED_ORIGINS` (default `*`).
+Optional OAuth & admin secrets: `GITHUB_CLIENT_ID` & `GITHUB_CLIENT_SECRET` (callback `https://<your-worker-domain>/auth/github/callback`), `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` (callback `https://<your-worker-domain>/auth/google/callback`), `ADMIN_PIN` (owner PIN fallback), `PROVIDER_ENCRYPTION_KEY_PREVIOUS` (zero-downtime key rotation), and `ADMIN_SECRET` (optional headless owner automation token). Worker variables include `OWNER_EMAIL`, `ALLOWED_EMAILS`, `PROVIDER_TIMEOUT_MS` (default `120000`), and `ALLOWED_ORIGINS` (default `*`).
 
 Deploy directly with Wrangler:
 

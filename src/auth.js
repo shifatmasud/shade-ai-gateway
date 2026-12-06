@@ -1,11 +1,14 @@
-import { json, error, digest, digestHex, timingSafeEqual, encryptSecret, decryptSecret } from "./http.js";
+import { json, error, readLimited, digest, digestHex, timingSafeEqual, encryptSecret, decryptSecret } from "./http.js";
 import { stateRequest } from "./state/gateway-state.js";
 
 const DEFAULT_TENANT_ID = "default";
 const SESSION_COOKIE = "shade_session";
 const OAUTH_COOKIE = "shade_oauth";
-const GOOGLE_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const USER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const PBKDF2_ITERATIONS = 100_000;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const DUMMY_PASSWORD_HASH = "pbkdf2_sha256$100000$000102030405060708090a0b0c0d0e0f$0000000000000000000000000000000000000000000000000000000000000000";
 const TENANT_ID_RE = /^(default|u_[0-9a-f]{24})$/;
 const TENANT_API_KEY_RE = /^sk-shade-(default|u_[0-9a-f]{24})\.([0-9a-f]{48,96})$/;
 const SESSION_TOKEN_RE = /^(?:(default|u_[0-9a-f]{24})\.)?([0-9a-f]{64})$/;
@@ -35,6 +38,59 @@ function bytesToBase64Url(bytes) {
   let binary = "";
   for (const b of bytes) binary += String.fromCharCode(b);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function bytesToHex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-f]*$/i.test(hex)) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function derivePbkdf2Hex(password, saltBytes, iterations = PBKDF2_ITERATIONS) {
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
+    keyMaterial,
+    256,
+  );
+  return bytesToHex(new Uint8Array(bits));
+}
+
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hashHex = await derivePbkdf2Hex(password, salt, PBKDF2_ITERATIONS);
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${hashHex}`;
+}
+
+async function verifyPassword(password, storedHash) {
+  if (typeof password !== "string" || typeof storedHash !== "string") return false;
+  const parts = storedHash.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isInteger(iterations) || iterations < 10_000 || iterations > 100_000) return false;
+  const salt = hexToBytes(parts[2]);
+  if (!salt || salt.length < 16 || !/^[0-9a-f]{64}$/.test(parts[3])) return false;
+  const derived = await derivePbkdf2Hex(password, salt, iterations);
+  return timingSafeEqual(derived, parts[3]);
+}
+
+function clientIp(request) {
+  return request.headers.get("cf-connecting-ip")
+    || request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+    || "unknown";
 }
 
 function cookieHeader(name, value, url, { path = "/admin", maxAge = 0, sameSite = "Lax" } = {}) {
@@ -106,6 +162,12 @@ function isGoogleOAuthConfigured(env) {
   return Boolean(clientId && clientSecret);
 }
 
+function isGitHubOAuthConfigured(env) {
+  const clientId = typeof env?.GITHUB_CLIENT_ID === "string" ? env.GITHUB_CLIENT_ID.trim() : "";
+  const clientSecret = typeof env?.GITHUB_CLIENT_SECRET === "string" ? env.GITHUB_CLIENT_SECRET.trim() : "";
+  return Boolean(clientId && clientSecret);
+}
+
 function normalizeEmail(value) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
@@ -127,6 +189,25 @@ async function resolveTenantIdForGoogleUser(sub, email, env) {
     return DEFAULT_TENANT_ID;
   }
   const hash = await digestHex(`google:${String(sub || "").trim()}`);
+  return `u_${hash.slice(0, 24)}`;
+}
+
+async function resolveTenantIdForEmail(email, env) {
+  const normalized = normalizeEmail(email);
+  const owner = normalizeEmail(env?.OWNER_EMAIL);
+  if (owner && normalized === owner) {
+    return DEFAULT_TENANT_ID;
+  }
+  const hash = await digestHex(`email:${normalized}`);
+  return `u_${hash.slice(0, 24)}`;
+}
+
+async function resolveTenantIdForGitHubUser(githubId, verifiedEmail, env) {
+  const owner = normalizeEmail(env?.OWNER_EMAIL);
+  if (owner && verifiedEmail && normalizeEmail(verifiedEmail) === owner) {
+    return DEFAULT_TENANT_ID;
+  }
+  const hash = await digestHex(`github:${String(githubId || "").trim()}`);
   return `u_${hash.slice(0, 24)}`;
 }
 
@@ -194,7 +275,8 @@ async function resolveClientAuth(request, env) {
     };
   }
 
-  if (!legacySecret && !isGoogleOAuthConfigured(env)) {
+  // Multi-tenant email/password auth is always enabled, so only fail-closed on 503 if encryption is missing.
+  if (!legacySecret && !isGoogleOAuthConfigured(env) && !(typeof env?.PROVIDER_ENCRYPTION_KEY === "string" && env.PROVIDER_ENCRYPTION_KEY.length >= 32)) {
     return { ok: false, status: 503, message: "Client API key is not configured correctly.", type: "configuration_error" };
   }
 
@@ -343,7 +425,7 @@ async function handleGoogleCallback(request, env, url) {
       method: "POST",
       body: {
         tokenHash,
-        ttlMs: GOOGLE_SESSION_TTL_MS,
+        ttlMs: USER_SESSION_TTL_MS,
         user: { email, name },
       },
       tenantId,
@@ -362,20 +444,385 @@ async function handleGoogleCallback(request, env, url) {
     const cookieValue = `${tenantId}.${token}`;
     return redirectWithCookies("/", [
       clearOAuth,
-      sessionCookieHeader(cookieValue, url, Math.floor(GOOGLE_SESSION_TTL_MS / 1000)),
+      sessionCookieHeader(cookieValue, url, Math.floor(USER_SESSION_TTL_MS / 1000)),
     ]);
   } catch {
     return redirectWithCookies("/?auth_error=session_failed", [clearOAuth]);
   }
 }
 
+function githubRedirectUri(url) {
+  return `${url.origin}/auth/github/callback`;
+}
+
+async function handleGitHubStart(env, url) {
+  if (!isGitHubOAuthConfigured(env)) {
+    return error("GitHub Sign-In is not configured on this Worker.", "configuration_error", 503);
+  }
+  const state = randomTokenHex(24);
+  const payload = JSON.stringify({
+    provider: "github",
+    state,
+    exp: Date.now() + OAUTH_STATE_TTL_MS,
+  });
+
+  let encrypted;
+  try {
+    encrypted = await encryptSecret(payload, env, "github-oauth-state");
+  } catch {
+    return error("OAuth encryption is not configured.", "configuration_error", 503);
+  }
+
+  const authUrl = new URL("https://github.com/login/oauth/authorize");
+  authUrl.searchParams.set("client_id", env.GITHUB_CLIENT_ID.trim());
+  authUrl.searchParams.set("redirect_uri", githubRedirectUri(url));
+  authUrl.searchParams.set("scope", "read:user user:email");
+  authUrl.searchParams.set("state", state);
+
+  return redirectWithCookies(authUrl.toString(), [
+    oauthCookieHeader(encrypted, url, Math.floor(OAUTH_STATE_TTL_MS / 1000)),
+  ]);
+}
+
+async function handleGitHubCallback(request, env, url) {
+  const clearOAuth = oauthCookieHeader("", url, 0);
+  if (!isGitHubOAuthConfigured(env)) {
+    return redirectWithCookies("/?auth_error=not_configured", [clearOAuth]);
+  }
+
+  if (url.searchParams.get("error")) {
+    return redirectWithCookies("/?auth_error=cancelled", [clearOAuth]);
+  }
+
+  const code = url.searchParams.get("code") || "";
+  const state = url.searchParams.get("state") || "";
+  const cookies = parseCookies(request.headers.get("Cookie"));
+  const encryptedState = cookies[OAUTH_COOKIE];
+  if (!code || !state || !encryptedState) {
+    return redirectWithCookies("/?auth_error=invalid_state", [clearOAuth]);
+  }
+
+  let saved;
+  try {
+    saved = JSON.parse(await decryptSecret(encryptedState, env, "github-oauth-state"));
+  } catch {
+    return redirectWithCookies("/?auth_error=invalid_state", [clearOAuth]);
+  }
+
+  if (
+    !saved ||
+    saved.provider !== "github" ||
+    typeof saved.state !== "string" ||
+    Date.now() > Number(saved.exp || 0) ||
+    !await timingSafeEqual(state, saved.state)
+  ) {
+    return redirectWithCookies("/?auth_error=invalid_state", [clearOAuth]);
+  }
+
+  let tokenData;
+  try {
+    const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        "user-agent": "shade-ai-gateway",
+      },
+      body: JSON.stringify({
+        client_id: env.GITHUB_CLIENT_ID.trim(),
+        client_secret: env.GITHUB_CLIENT_SECRET.trim(),
+        code,
+        redirect_uri: githubRedirectUri(url),
+      }),
+    });
+    if (!tokenRes.ok) {
+      return redirectWithCookies("/?auth_error=token_exchange_failed", [clearOAuth]);
+    }
+    tokenData = await tokenRes.json();
+  } catch {
+    return redirectWithCookies("/?auth_error=token_exchange_failed", [clearOAuth]);
+  }
+
+  const accessToken = typeof tokenData?.access_token === "string" ? tokenData.access_token : "";
+  if (!accessToken) {
+    return redirectWithCookies("/?auth_error=token_exchange_failed", [clearOAuth]);
+  }
+
+  const ghHeaders = {
+    authorization: `Bearer ${accessToken}`,
+    accept: "application/vnd.github+json",
+    "user-agent": "shade-ai-gateway",
+  };
+
+  let profile;
+  let verifiedEmail = "";
+  try {
+    const [userRes, emailsRes] = await Promise.all([
+      fetch("https://api.github.com/user", { headers: ghHeaders }),
+      fetch("https://api.github.com/user/emails", { headers: ghHeaders }),
+    ]);
+    if (!userRes.ok) {
+      return redirectWithCookies("/?auth_error=profile_failed", [clearOAuth]);
+    }
+    profile = await userRes.json();
+    if (emailsRes.ok) {
+      const emails = await emailsRes.json();
+      if (Array.isArray(emails)) {
+        const owner = normalizeEmail(env?.OWNER_EMAIL);
+        const ownerMatch = owner && emails.find(e => e?.verified === true && normalizeEmail(e?.email) === owner);
+        const primaryVerified = emails.find(e => e?.verified === true && e?.primary === true);
+        const anyVerified = emails.find(e => e?.verified === true);
+        verifiedEmail = normalizeEmail((ownerMatch || primaryVerified || anyVerified)?.email);
+      }
+    }
+  } catch {
+    return redirectWithCookies("/?auth_error=profile_failed", [clearOAuth]);
+  }
+
+  const githubId = profile?.id !== undefined && profile?.id !== null ? String(profile.id).trim() : "";
+  const login = typeof profile?.login === "string" ? profile.login.trim().slice(0, 80) : "";
+  const name = typeof profile?.name === "string" && profile.name.trim() ? profile.name.trim().slice(0, 120) : login;
+  const displayIdentity = verifiedEmail || (login ? `@${login}` : "");
+  if (!githubId || !displayIdentity) {
+    return redirectWithCookies("/?auth_error=profile_failed", [clearOAuth]);
+  }
+
+  const allowlistConfigured = typeof env?.ALLOWED_EMAILS === "string" && env.ALLOWED_EMAILS.trim() && env.ALLOWED_EMAILS.trim() !== "*";
+  if (allowlistConfigured) {
+    if (!verifiedEmail || !isAllowedEmail(verifiedEmail, env)) {
+      return redirectWithCookies("/?auth_error=not_allowed", [clearOAuth]);
+    }
+  }
+
+  try {
+    const tenantId = await resolveTenantIdForGitHubUser(githubId, verifiedEmail, env);
+    const token = randomTokenHex(32);
+    const tokenHash = await digestHex(token);
+    const created = await stateRequest(env, "/auth/session", {
+      method: "POST",
+      body: {
+        tokenHash,
+        ttlMs: USER_SESSION_TTL_MS,
+        user: { email: displayIdentity, name },
+      },
+      tenantId,
+    });
+    if (!created.ok) {
+      return redirectWithCookies("/?auth_error=session_failed", [clearOAuth]);
+    }
+
+    if (tenantId !== DEFAULT_TENANT_ID || !configuredClientApiKey(env)) {
+      const state = await stateRequest(env, "/admin/state?secrets=1", { tenantId });
+      if (state.ok) {
+        await ensureTenantGatewayKey(tenantId, env, state.data?.encryptedGatewayKey || "");
+      }
+    }
+
+    return redirectWithCookies("/", [
+      clearOAuth,
+      sessionCookieHeader(`${tenantId}.${token}`, url, Math.floor(USER_SESSION_TTL_MS / 1000)),
+    ]);
+  } catch {
+    return redirectWithCookies("/?auth_error=session_failed", [clearOAuth]);
+  }
+}
+
+async function handlePasswordSignup(request, env, url) {
+  if (!isSameOrigin(request, url)) {
+    return error("Cross-origin signup is not allowed.", "authentication_error", 403);
+  }
+  let body;
+  try {
+    const raw = await readLimited(request, 4096);
+    if (raw === null) return error("Request body too large.", "invalid_request_error", 413);
+    body = JSON.parse(raw);
+  } catch {
+    return error("Invalid JSON.", "invalid_request_error", 400);
+  }
+
+  const email = normalizeEmail(body?.email);
+  const password = typeof body?.password === "string" ? body.password : "";
+  if (!email || email.length > 200 || !EMAIL_RE.test(email)) {
+    return error("Enter a valid email address.", "invalid_request_error", 400);
+  }
+  if (password.length < 8 || password.length > 128) {
+    return error("Password must be between 8 and 128 characters.", "invalid_request_error", 400);
+  }
+  if (!isAllowedEmail(email, env)) {
+    return error("This email is not on the allowlist for this gateway.", "authentication_error", 403);
+  }
+
+  const owner = normalizeEmail(env?.OWNER_EMAIL);
+  if (owner && email === owner) {
+    return error("This email is reserved for the workspace owner. Sign in with your owner PIN.", "authentication_error", 403);
+  }
+
+  const tenantId = await resolveTenantIdForEmail(email, env);
+  const ip = clientIp(request);
+
+  try {
+    const check = await stateRequest(env, "/auth/check", {
+      method: "POST",
+      body: { ip },
+      tenantId,
+    });
+    if (!check.ok) return error("Auth storage is unavailable.", "service_unavailable", 503);
+    if (!check.data.allowed) {
+      const retryAfter = Number(check.data.retryAfter || 60);
+      return error(
+        `Too many attempts. Try again in ${retryAfter}s.`,
+        "rate_limit_error",
+        429,
+        { "retry-after": String(retryAfter) },
+      );
+    }
+
+    const passwordHash = await hashPassword(password);
+    const registered = await stateRequest(env, "/auth/register", {
+      method: "POST",
+      body: { email, passwordHash },
+      tenantId,
+    });
+    if (registered.status === 409) {
+      return error("An account with this email already exists. Sign in instead.", "conflict_error", 409);
+    }
+    if (!registered.ok) return error("Could not create account.", "service_unavailable", 503);
+
+    const token = randomTokenHex(32);
+    const tokenHash = await digestHex(token);
+    const created = await stateRequest(env, "/auth/session", {
+      method: "POST",
+      body: { tokenHash, ip, ttlMs: USER_SESSION_TTL_MS, user: { email } },
+      tenantId,
+    });
+    if (!created.ok) return error("Could not start session.", "service_unavailable", 503);
+
+    await ensureTenantGatewayKey(tenantId, env, "");
+
+    return json(
+      { authenticated: true, email, tenantId, expiresAt: created.data.expiresAt },
+      201,
+      { "set-cookie": sessionCookieHeader(`${tenantId}.${token}`, url, Math.floor(USER_SESSION_TTL_MS / 1000)) },
+    );
+  } catch {
+    return error("Auth storage is unavailable.", "service_unavailable", 503);
+  }
+}
+
+async function handlePasswordLogin(request, env, url) {
+  if (!isSameOrigin(request, url)) {
+    return error("Cross-origin login is not allowed.", "authentication_error", 403);
+  }
+  let body;
+  try {
+    const raw = await readLimited(request, 4096);
+    if (raw === null) return error("Request body too large.", "invalid_request_error", 413);
+    body = JSON.parse(raw);
+  } catch {
+    return error("Invalid JSON.", "invalid_request_error", 400);
+  }
+
+  const email = normalizeEmail(body?.email);
+  const password = typeof body?.password === "string" ? body.password : "";
+  if (!email || email.length > 200 || !EMAIL_RE.test(email) || !password || password.length > 128) {
+    return error("Enter your email and password.", "invalid_request_error", 400);
+  }
+  if (!isAllowedEmail(email, env)) {
+    return error("Invalid email or password.", "authentication_error", 401);
+  }
+
+  const tenantId = await resolveTenantIdForEmail(email, env);
+  const ip = clientIp(request);
+
+  try {
+    const check = await stateRequest(env, "/auth/check", {
+      method: "POST",
+      body: { ip },
+      tenantId,
+    });
+    if (!check.ok) return error("Auth storage is unavailable.", "service_unavailable", 503);
+    if (!check.data.allowed) {
+      const retryAfter = Number(check.data.retryAfter || 60);
+      return error(
+        `Too many failed attempts. Try again in ${retryAfter}s.`,
+        "rate_limit_error",
+        429,
+        { "retry-after": String(retryAfter) },
+      );
+    }
+
+    const creds = await stateRequest(env, "/auth/credentials", { tenantId });
+    if (!creds.ok) return error("Auth storage is unavailable.", "service_unavailable", 503);
+
+    const storedHash = creds.data?.passwordHash || DUMMY_PASSWORD_HASH;
+    const passwordMatches = await verifyPassword(password, storedHash);
+    const valid = Boolean(creds.data?.exists) && passwordMatches;
+
+    if (!valid) {
+      const failed = await stateRequest(env, "/auth/failure", {
+        method: "POST",
+        body: { ip },
+        tenantId,
+      });
+      if (failed.ok && failed.data?.locked) {
+        const retryAfter = Number(failed.data.retryAfter || 60);
+        return error(
+          `Too many failed attempts. Try again in ${retryAfter}s.`,
+          "rate_limit_error",
+          429,
+          { "retry-after": String(retryAfter) },
+        );
+      }
+      return error("Invalid email or password.", "authentication_error", 401);
+    }
+
+    const token = randomTokenHex(32);
+    const tokenHash = await digestHex(token);
+    const created = await stateRequest(env, "/auth/session", {
+      method: "POST",
+      body: { tokenHash, ip, ttlMs: USER_SESSION_TTL_MS, user: { email } },
+      tenantId,
+    });
+    if (!created.ok) return error("Could not start session.", "service_unavailable", 503);
+
+    if (tenantId !== DEFAULT_TENANT_ID || !configuredClientApiKey(env)) {
+      const state = await stateRequest(env, "/admin/state?secrets=1", { tenantId });
+      if (state.ok) {
+        await ensureTenantGatewayKey(tenantId, env, state.data?.encryptedGatewayKey || "");
+      }
+    }
+
+    return json(
+      { authenticated: true, email, tenantId, expiresAt: created.data.expiresAt },
+      200,
+      { "set-cookie": sessionCookieHeader(`${tenantId}.${token}`, url, Math.floor(USER_SESSION_TTL_MS / 1000)) },
+    );
+  } catch {
+    return error("Auth storage is unavailable.", "service_unavailable", 503);
+  }
+}
+
 async function authRoutes(request, env, url) {
   if (request.method === "GET" && url.pathname === "/auth/config") {
     return json({
+      passwordEnabled: true,
+      githubEnabled: isGitHubOAuthConfigured(env),
       googleEnabled: isGoogleOAuthConfigured(env),
       pinEnabled: Boolean(configuredAdminPin(env)),
       multiTenant: true,
     });
+  }
+  if (request.method === "POST" && url.pathname === "/auth/signup") {
+    return handlePasswordSignup(request, env, url);
+  }
+  if (request.method === "POST" && url.pathname === "/auth/login") {
+    return handlePasswordLogin(request, env, url);
+  }
+  if (request.method === "GET" && url.pathname === "/auth/github") {
+    return handleGitHubStart(env, url);
+  }
+  if (request.method === "GET" && url.pathname === "/auth/github/callback") {
+    return handleGitHubCallback(request, env, url);
   }
   if (request.method === "GET" && url.pathname === "/auth/google") {
     return handleGoogleStart(env, url);
@@ -390,17 +837,22 @@ export {
   DEFAULT_TENANT_ID,
   SESSION_COOKIE,
   OAUTH_COOKIE,
-  GOOGLE_SESSION_TTL_MS,
+  USER_SESSION_TTL_MS,
   isValidTenantId,
   parseCookies,
   randomTokenHex,
+  hashPassword,
+  verifyPassword,
   sessionCookieHeader,
   isSameOrigin,
   configuredAdminPin,
   configuredClientApiKey,
   isGoogleOAuthConfigured,
+  isGitHubOAuthConfigured,
   isAllowedEmail,
   resolveTenantIdForGoogleUser,
+  resolveTenantIdForEmail,
+  resolveTenantIdForGitHubUser,
   parseSessionCookie,
   generateTenantGatewayKey,
   ensureTenantGatewayKey,

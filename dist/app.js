@@ -11,21 +11,21 @@
   $('#codeUrl').textContent = clientUrl;
   let keys = [];
   let clientApiKey = '';
-  let authConfig = { googleEnabled: false, pinEnabled: true };
+  let authMode = 'signin';
+  let authConfig = { passwordEnabled: true, githubEnabled: false, googleEnabled: false, pinEnabled: true };
   let busy = false;
 
   const AUTH_ERROR_MESSAGES = {
-    cancelled: 'Google sign-in was cancelled.',
+    cancelled: 'Sign-in was cancelled.',
     invalid_state: 'Sign-in expired. Please try again.',
-    token_exchange_failed: 'Could not complete Google sign-in. Please try again.',
-    profile_failed: 'Could not read your Google profile. Please try again.',
-    unverified_email: 'A verified Google email address is required.',
-    not_allowed: 'This Google account is not on the allowlist for this gateway.',
-    not_configured: 'Google Sign-In is not configured on this server.',
+    token_exchange_failed: 'Could not complete sign-in. Please try again.',
+    profile_failed: 'Could not read your account profile. Please try again.',
+    unverified_email: 'A verified email address is required.',
+    not_allowed: 'This account is not on the allowlist for this gateway.',
+    not_configured: 'This sign-in provider is not configured on this server.',
     session_failed: 'Could not start your session. Please try again.',
   };
 
-  // Strip any legacy #manage= hash or ?auth_error= query after reading it.
   if (location.hash.includes('manage=')) {
     history.replaceState(null, '', location.pathname + location.search);
   }
@@ -57,25 +57,37 @@
     if (!button) return;
     button.querySelectorAll('.ir-a, .ir-b').forEach(node => { node.textContent = label; });
   }
+  function setAuthMode(mode) {
+    authMode = mode === 'signup' ? 'signup' : 'signin';
+    const isSignup = authMode === 'signup';
+    $('#tabSignIn').classList.toggle('is-active', !isSignup);
+    $('#tabSignUp').classList.toggle('is-active', isSignup);
+    $('#tabSignIn').setAttribute('aria-selected', String(!isSignup));
+    $('#tabSignUp').setAttribute('aria-selected', String(isSignup));
+    $('#loginHeading').textContent = isSignup ? 'Create account' : 'Sign in';
+    $('#authPassword').autocomplete = isSignup ? 'new-password' : 'current-password';
+    $('#authPassword').placeholder = isSignup ? 'Create a password (8+ chars)' : 'Enter your password';
+    setButtonLabel($('#emailAuthSubmit'), isSignup ? 'Create account' : 'Sign in');
+    sayLock('');
+  }
   function applyAuthConfig() {
-    const googleWrap = $('#googleLoginWrap');
-    const pinWrap = $('#pinLoginWrap');
-    const pinToggleWrap = $('#pinToggleWrap');
-    const heading = $('#loginHeading');
-    const badge = $('#loginBadge');
+    const hasOAuth = authConfig.githubEnabled || authConfig.googleEnabled;
+    $('#oauthWrap').hidden = !hasOAuth;
+    $('#githubLoginBtn').hidden = !authConfig.githubEnabled;
+    $('#googleLoginBtn').hidden = !authConfig.googleEnabled;
+    $('#oauthDivider').hidden = !(hasOAuth && authConfig.passwordEnabled);
+    $('#passwordAuthWrap').hidden = !authConfig.passwordEnabled;
+    $('#passwordOnlyCopy').hidden = hasOAuth;
 
-    if (authConfig.googleEnabled) {
-      googleWrap.hidden = false;
-      heading.textContent = 'Sign in';
-      badge.textContent = 'GOOGLE / BYOK';
-      pinToggleWrap.hidden = !authConfig.pinEnabled;
-      pinWrap.hidden = true;
+    if (authConfig.passwordEnabled || hasOAuth) {
+      $('#pinToggleWrap').hidden = !authConfig.pinEnabled;
+      $('#pinLoginWrap').hidden = true;
+      setAuthMode(authMode);
     } else {
-      googleWrap.hidden = true;
-      pinToggleWrap.hidden = true;
-      pinWrap.hidden = !authConfig.pinEnabled;
-      heading.textContent = 'Sign in with PIN';
-      badge.textContent = 'SESSION COOKIE';
+      $('#pinToggleWrap').hidden = true;
+      $('#pinLoginWrap').hidden = !authConfig.pinEnabled;
+      $('#loginHeading').textContent = 'Sign in with PIN';
+      $('#loginBadge').textContent = 'SESSION COOKIE';
     }
   }
   function applyClientKey(value, { canRotate = false, source = 'env' } = {}) {
@@ -154,11 +166,13 @@
     try {
       const cfg = await api('/auth/config');
       authConfig = {
+        passwordEnabled: cfg.passwordEnabled !== false,
+        githubEnabled: Boolean(cfg.githubEnabled),
         googleEnabled: Boolean(cfg.googleEnabled),
         pinEnabled: Boolean(cfg.pinEnabled),
       };
     } catch {
-      authConfig = { googleEnabled: false, pinEnabled: true };
+      authConfig = { passwordEnabled: true, githubEnabled: false, googleEnabled: false, pinEnabled: true };
     }
     applyAuthConfig();
   }
@@ -188,6 +202,38 @@
       }
     }
   }
+
+  $('#tabSignIn').addEventListener('click', () => setAuthMode('signin'));
+  $('#tabSignUp').addEventListener('click', () => setAuthMode('signup'));
+
+  $('#emailAuthForm').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (busy) return;
+    const emailInput = $('#authEmail');
+    const passInput = $('#authPassword');
+    const email = emailInput.value.trim();
+    const password = passInput.value;
+    if (!email || !password) {
+      sayLock('Enter your email and password.', 'error');
+      return;
+    }
+    busy = true;
+    $('#emailAuthSubmit').disabled = true;
+    const endpoint = authMode === 'signup' ? '/auth/signup' : '/auth/login';
+    sayLock(authMode === 'signup' ? 'Creating account…' : 'Signing in…');
+    try {
+      await api(endpoint, { method: 'POST', body: JSON.stringify({ email, password }) });
+      passInput.value = '';
+      await load();
+    } catch (error) {
+      passInput.value = '';
+      passInput.focus();
+      sayLock(error.message, 'error');
+    } finally {
+      busy = false;
+      $('#emailAuthSubmit').disabled = false;
+    }
+  });
 
   $('#togglePinLogin').addEventListener('click', () => {
     const pinWrap = $('#pinLoginWrap');

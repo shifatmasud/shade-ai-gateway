@@ -226,6 +226,42 @@ class GatewayState {
     return json({ ok: true });
   }
 
+  #handleRegisterAccount(body) {
+    const email = typeof body?.email === "string" ? body.email.trim().toLowerCase().slice(0, 200) : "";
+    const passwordHash = typeof body?.passwordHash === "string" ? body.passwordHash.trim() : "";
+    if (!email || !passwordHash.startsWith("pbkdf2_sha256$")) {
+      return error("Invalid account registration payload.", "invalid_request_error", 400);
+    }
+    const existing = this.#getSetting("password_hash", "");
+    if (existing) {
+      return error("An account with this email already exists. Sign in instead.", "conflict_error", 409);
+    }
+    this.#setSetting("user_email", email);
+    this.#setSetting("password_hash", passwordHash);
+    if (typeof body?.name === "string" && body.name.trim()) {
+      this.#setSetting("user_name", body.name.trim().slice(0, 120));
+    }
+    return json({ registered: true }, 201);
+  }
+
+  #handleGetCredentials() {
+    const passwordHash = this.#getSetting("password_hash", "") || null;
+    const email = this.#getSetting("user_email", "") || null;
+    return json({ exists: Boolean(passwordHash), passwordHash, email });
+  }
+
+  #handleSetPassword(body) {
+    const passwordHash = typeof body?.passwordHash === "string" ? body.passwordHash.trim() : "";
+    if (!passwordHash.startsWith("pbkdf2_sha256$")) {
+      return error("Invalid password hash.", "invalid_request_error", 400);
+    }
+    this.#setSetting("password_hash", passwordHash);
+    if (typeof body?.email === "string" && body.email.trim()) {
+      this.#setSetting("user_email", body.email.trim().toLowerCase().slice(0, 200));
+    }
+    return json({ saved: true });
+  }
+
   async #verifyGatewayKeyHash(tokenHash) {
     if (typeof tokenHash !== "string" || !/^[0-9a-f]{64}$/.test(tokenHash)) return false;
     const expected = this.#getSetting("gateway_api_key_hash", "");
@@ -619,6 +655,9 @@ class GatewayState {
     if (method === "POST" && url.pathname === "/auth/session") return this.#handleCreateSession(body);
     if (method === "POST" && url.pathname === "/auth/verify") return this.#handleVerifySession(body);
     if (method === "DELETE" && url.pathname === "/auth/session") return this.#handleDeleteSession(body);
+    if (method === "POST" && url.pathname === "/auth/register") return this.#handleRegisterAccount(body);
+    if (method === "GET" && url.pathname === "/auth/credentials") return this.#handleGetCredentials();
+    if (method === "PUT" && url.pathname === "/auth/password") return this.#handleSetPassword(body);
     if (method === "POST" && url.pathname === "/auth/api-key") return this.#handleVerifyApiKey(body);
     if (method === "POST" && url.pathname === "/chat/plan") return this.#handleChatPlan(body);
     if (method === "POST" && url.pathname === "/chat/release") return this.#handleChatRelease(body);
