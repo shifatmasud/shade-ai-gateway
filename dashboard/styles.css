@@ -47,6 +47,8 @@ button:disabled,.button:disabled{opacity:.5;cursor:wait;transform:none}
 .pill,.count,.key-status{border-radius:999px;background:var(--surface-3);color:var(--content-2);padding:7px 10px;font-size:10px;font-weight:650;letter-spacing:.08em}
 .pill.green{background:var(--success-surface);color:var(--green)}
 .key-status.cooldown{background:var(--warning-surface);color:#795300}
+.key-status.quarantined{background:var(--error-surface);color:#9c3434}
+.manager-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .divider{height:1px;margin:32px 0;background:var(--line)}
 .keys{display:grid;gap:8px}
 .key-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:15px 0;border-bottom:0}
