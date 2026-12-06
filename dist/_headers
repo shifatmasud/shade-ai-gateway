@@ -1,0 +1,11 @@
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+  X-Content-Type-Options: nosniff
+
+/app.js
+  Cache-Control: no-cache
+  X-Content-Type-Options: nosniff
+
+/brand/*
+  Cache-Control: public, max-age=86400
+  X-Content-Type-Options: nosniff

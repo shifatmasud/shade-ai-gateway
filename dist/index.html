@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="light">
   <title>Shade · AI Gateway</title>
   <link rel="icon" type="image/svg+xml" href="/brand/favicon.svg">
-  <script type="module" crossorigin src="/assets/index-DjBcy-ak.js"></script>
-  <link rel="stylesheet" crossorigin href="/assets/index-voCqNA5u.css">
+  <script type="module" crossorigin src="/assets/index-Cgcx7Zww.js"></script>
+  <link rel="stylesheet" crossorigin href="/assets/index-BxfABR_W.css">
 </head>
 <body>
   <main class="shell">
@@ -22,7 +22,7 @@
       <p class="lede">One endpoint. Automatic key rotation.</p>
     </section>
     <section class="panel" id="managerPanel" hidden>
-      <div class="section-head"><div><p class="eyebrow">CLIENT ACCESS</p><h2>Gateway API key</h2></div><span id="clientKeyStatus" class="pill green">CONFIGURED</span></div>
+      <div class="section-head"><div><p class="eyebrow">CLIENT ACCESS</p><h2>Gateway API key</h2></div><div class="manager-actions"><span id="clientKeyStatus" class="pill green">CONFIGURED</span><button id="logoutBtn" type="button" class="surface-button surface-button--light surface-button--compact" data-surface-button data-ink-kind="sound"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Sign out</span><span class="ir-b" aria-hidden="true">Sign out</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Sign out</span><span class="ir-b" aria-hidden="true">Sign out</span></span></span></span></button></div></div>
       <label for="clientApiKey">SHADE CLIENT BEARER KEY</label>
       <div class="input-row client-key-row">
         <input id="clientApiKey" type="password" readonly autocomplete="off" spellcheck="false" placeholder="GATEWAY_API_KEY is not configured" aria-label="Shade client API key">
@@ -45,7 +45,15 @@
       <p id="message" class="message" role="status"></p>
     </section>
     <section class="panel locked" id="lockedPanel" hidden>
-      <p class="eyebrow">MANAGER</p><h2>Private link required</h2><p id="lockMessage" class="message error" role="status"></p>
+      <div class="section-head"><div><p class="eyebrow">MANAGER</p><h2>Sign in with PIN</h2></div><span class="pill">SESSION COOKIE</span></div>
+      <form id="loginForm" autocomplete="off">
+        <label for="adminPin">ADMIN PIN</label>
+        <div class="input-row">
+          <input id="adminPin" type="password" inputmode="numeric" autocomplete="current-password" spellcheck="false" placeholder="Enter PIN" aria-label="Admin PIN" required>
+          <button id="unlockBtn" type="submit" class="surface-button surface-button--dark" data-surface-button data-ink-kind="cta"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Unlock</span><span class="ir-b" aria-hidden="true">Unlock</span></span></span><span class="ink" aria-hidden="true"><span class="surface-button__label ink-par"><span class="ir"><span class="ir-a">Unlock</span><span class="ir-b" aria-hidden="true">Unlock</span></span></span></span></button>
+        </div>
+      </form>
+      <p id="lockMessage" class="message" role="status"></p>
     </section>
     <section class="panel client-panel">
       <div class="section-head"><div><p class="eyebrow">CLIENT</p><h2>One endpoint</h2></div><span class="pill green">API KEY REQUIRED</span></div>
