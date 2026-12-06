@@ -515,6 +515,31 @@ class GatewayState {
     }, 201);
   }
 
+  #handleImportKeys(body) {
+    const items = Array.isArray(body?.keys) ? body.keys.slice(0, 100) : [];
+    const now = Date.now();
+    let imported = 0;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const id = typeof item?.id === "string" && /^[a-z0-9-]{1,80}$/i.test(item.id) ? item.id : "";
+      const encryptedKey = typeof item?.encryptedKey === "string" ? item.encryptedKey : "";
+      if (!id || !encryptedKey) continue;
+      const legacy = item.legacy ? 1 : 0;
+      const exists = this.sql.exec("SELECT id FROM provider_keys WHERE id = ?", id).toArray();
+      if (exists.length) continue;
+      this.sql.exec(
+        "INSERT INTO provider_keys (id, encrypted_key, legacy, created_at) VALUES (?, ?, ?, ?)",
+        id,
+        encryptedKey,
+        legacy,
+        now + i,
+      );
+      imported++;
+    }
+    const total = Number(this.sql.exec("SELECT COUNT(*) AS count FROM provider_keys").toArray()[0]?.count || 0);
+    return json({ imported, total });
+  }
+
   #handleDeleteKey(body) {
     const id = typeof body?.id === "string" ? body.id : "";
     if (!id) return error("Missing id.", "invalid_request_error", 400);
@@ -561,6 +586,7 @@ class GatewayState {
     }
     if (method === "PUT" && url.pathname === "/admin/base-url") return this.#handleSetBaseUrl(body);
     if (method === "POST" && url.pathname === "/admin/keys") return this.#handleAddKey(body);
+    if (method === "POST" && url.pathname === "/admin/keys/import") return this.#handleImportKeys(body);
     if (method === "DELETE" && url.pathname === "/admin/keys") return this.#handleDeleteKey(body);
     return error("Not found.", "not_found", 404);
   }

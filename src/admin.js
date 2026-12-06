@@ -1,4 +1,4 @@
-import { json, error, readLimited, digestHex, timingSafeEqual, encryptSecret, assertPublicHost, validateBaseUrl } from "./http.js";
+import { json, error, readLimited, digestHex, timingSafeEqual, encryptSecret, decryptSecret, assertPublicHost, validateBaseUrl } from "./http.js";
 import { discoverModels } from "./providers/gemini.js";
 import { stateRequest, SESSION_TTL_MS } from "./state/gateway-state.js";
 import { refreshModelCatalog } from "./models.js";
@@ -266,6 +266,52 @@ async function adminRoutes(request, env, url) {
       return json(added.data, 201);
     } catch {
       return error("Could not securely save this key.", "service_unavailable", 503);
+    }
+  }
+
+  if (request.method === "POST" && url.pathname === "/admin/keys/import") {
+    let body;
+    try {
+      const raw = await readLimited(request, 65536);
+      if (raw === null) return error("Request body too large.", "invalid_request_error", 413);
+      body = JSON.parse(raw);
+    } catch {
+      return error("Invalid JSON.", "invalid_request_error", 400);
+    }
+    const incoming = Array.isArray(body?.keys) ? body.keys : [];
+    if (!incoming.length || incoming.length > 100) {
+      return error("Provide between 1 and 100 encrypted keys.", "invalid_request_error", 400);
+    }
+    const verified = [];
+    for (const item of incoming) {
+      const id = typeof item?.id === "string" ? item.id.trim() : "";
+      const encryptedKey = typeof item?.encryptedKey === "string" ? item.encryptedKey.trim() : "";
+      const legacy = Boolean(item?.legacy);
+      if (!/^[a-z0-9-]{1,80}$/i.test(id) || !encryptedKey.startsWith("v1.")) {
+        return error(`Invalid key entry: ${id || "unknown"}.`, "invalid_request_error", 400);
+      }
+      try {
+        const plain = await decryptSecret(encryptedKey, env, id, legacy);
+        if (!plain) throw new Error("empty");
+      } catch {
+        return error(`Could not verify encrypted key: ${id}.`, "invalid_request_error", 400);
+      }
+      verified.push({ id, encryptedKey, legacy });
+    }
+    try {
+      const result = await stateRequest(env, "/admin/keys/import", {
+        method: "POST",
+        body: { keys: verified },
+      });
+      if (!result.ok) return error("Could not import keys.", "service_unavailable", 503);
+      let modelsCount = 0;
+      try {
+        const refreshed = await refreshModelCatalog(env);
+        modelsCount = Array.isArray(refreshed) ? refreshed.length : 0;
+      } catch {}
+      return json({ ...result.data, modelsCount });
+    } catch {
+      return error("Could not import keys.", "service_unavailable", 503);
     }
   }
 

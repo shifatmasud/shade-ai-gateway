@@ -532,3 +532,39 @@ test('active SSE streams outlive PROVIDER_TIMEOUT_MS without being aborted', asy
   assert.match(stream, /data: \[DONE\]/);
   await ctx.flush();
 });
+
+test('authenticated encrypted key import verifies ciphertexts and stays idempotent', async () => {
+  originalFetch = globalThis.fetch;
+  const { encryptSecret } = await import('../src/http.js');
+  const { env } = makeEnv();
+  const ctx = makeCtx();
+  const cookie = await loginAsAdmin(env, ctx);
+
+  const validCipher = await encryptSecret('google-migrated-key-1', env, 'migrated-key-1');
+  const badRes = await worker.fetch(request('/admin/keys/import', {
+    method: 'POST',
+    cookie,
+    body: { keys: [{ id: 'migrated-key-1', encryptedKey: 'v1.bad.cipher' }] },
+  }), env, ctx);
+  assert.equal(badRes.status, 400);
+
+  const okRes = await worker.fetch(request('/admin/keys/import', {
+    method: 'POST',
+    cookie,
+    body: { keys: [{ id: 'migrated-key-1', encryptedKey: validCipher, legacy: false }] },
+  }), env, ctx);
+  assert.equal(okRes.status, 200);
+  const okData = await okRes.json();
+  assert.equal(okData.imported, 1);
+  assert.equal(okData.total, 1);
+
+  const dupRes = await worker.fetch(request('/admin/keys/import', {
+    method: 'POST',
+    cookie,
+    body: { keys: [{ id: 'migrated-key-1', encryptedKey: validCipher, legacy: false }] },
+  }), env, ctx);
+  assert.equal(dupRes.status, 200);
+  const dupData = await dupRes.json();
+  assert.equal(dupData.imported, 0);
+  assert.equal(dupData.total, 1);
+});
