@@ -12,14 +12,14 @@ import {
 
 const MAX_BODY_BYTES = 1048576;
 
-function persistSignatures(env, ctx, captured) {
+function persistSignatures(env, ctx, captured, tenantId = "default") {
   if (!captured.length) return;
   schedule(ctx, (async () => {
     const entries = await Promise.all(captured.map(async item => ({
       hash: await thoughtSignatureHash(item.model, item.toolCallId),
       signature: item.signature,
     })));
-    await stateRequest(env, "/signatures", { method: "POST", body: { entries } });
+    await stateRequest(env, "/signatures", { method: "POST", body: { entries }, tenantId });
   })());
 }
 
@@ -77,7 +77,7 @@ function responseWithCleanup(response, model, timeout, onDone) {
   return new Response(stream, { status: response.status, statusText: response.statusText, headers });
 }
 
-async function handleChat(request, env, ctx) {
+async function handleChat(request, env, ctx, { tenantId = "default", authTokenHash = null } = {}) {
   if (Number(request.headers.get("content-length") || 0) > MAX_BODY_BYTES) {
     return error("Request body too large.", "invalid_request_error", 413);
   }
@@ -108,8 +108,18 @@ async function handleChat(request, env, ctx) {
   try {
     const planned = await stateRequest(env, "/chat/plan", {
       method: "POST",
-      body: { model: body.model, signatureHashes },
+      body: {
+        model: body.model,
+        signatureHashes,
+        ...(authTokenHash ? { authTokenHash } : {}),
+      },
+      tenantId,
     });
+    if (planned.status === 401) {
+      return error("A valid API key is required.", "authentication_error", 401, {
+        "www-authenticate": "Bearer",
+      });
+    }
     if (!planned.ok) return error("Key storage unavailable.", "service_unavailable", 503);
     plan = planned.data;
   } catch {
@@ -118,7 +128,11 @@ async function handleChat(request, env, ctx) {
 
   const releaseLease = () => {
     if (plan?.leaseId) {
-      schedule(ctx, stateRequest(env, "/chat/release", { method: "POST", body: { leaseId: plan.leaseId } }));
+      schedule(ctx, stateRequest(env, "/chat/release", {
+        method: "POST",
+        body: { leaseId: plan.leaseId },
+        tenantId,
+      }));
       plan.leaseId = null;
     }
   };
@@ -181,6 +195,7 @@ async function handleChat(request, env, ctx) {
       schedule(ctx, stateRequest(env, "/keys/quarantine", {
         method: "POST",
         body: { keyId: key.id, reason: "decrypt_failed", seconds: 3600 },
+        tenantId,
       }));
       continue;
     }
@@ -232,13 +247,13 @@ async function handleChat(request, env, ctx) {
       timeout.reset();
       if (body.stream === true) {
         response = normalizeToolCallStream(response, body.model, captured => {
-          persistSignatures(env, ctx, captured);
+          persistSignatures(env, ctx, captured, tenantId);
         });
       } else {
         const cloned = response.clone();
         schedule(ctx, cloned.json().then(payload => {
           const { captured } = extractThoughtSignatures(payload, body.model);
-          persistSignatures(env, ctx, captured);
+          persistSignatures(env, ctx, captured, tenantId);
         }).catch(() => {}));
       }
       return responseWithCleanup(response, body.model, timeout, releaseLease);
@@ -273,6 +288,7 @@ async function handleChat(request, env, ctx) {
         await stateRequest(env, "/keys/cooldown", {
           method: "POST",
           body: { keyId: key.id, model: body.model, seconds: decision.seconds },
+          tenantId,
         });
       } catch {
         releaseLease();
@@ -288,6 +304,7 @@ async function handleChat(request, env, ctx) {
         await stateRequest(env, "/keys/quarantine", {
           method: "POST",
           body: { keyId: key.id, reason: decision.reason, seconds: decision.seconds },
+          tenantId,
         });
       } catch {
         releaseLease();

@@ -105,5 +105,14 @@ footer span{padding:0 7px;color:#ccc}
 .client-key-row input{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;letter-spacing:.015em}
 .client-key-row input[readonly]{cursor:text}
 .key-actions{flex-wrap:wrap}
-@media(max-width:809.98px){.client-key-row{gap:10px}.client-key-row button{width:100%}.key-actions{align-items:flex-end}}
+.oauth-wrap{display:flex;flex-direction:column;align-items:flex-start;gap:16px}
+.oauth-copy{margin:0;max-width:520px;color:var(--content-2);font-size:13px;line-height:1.55}
+.google-btn{padding:0 26px}
+.google-btn__content{display:inline-flex;align-items:center;gap:10px}
+.google-icon{flex:none;display:block}
+.pin-toggle-wrap{margin-top:4px}
+.text-toggle{min-height:auto;padding:4px 0;border:0;border-radius:0;background:transparent;color:var(--content-2);font-size:12px;font-weight:500;text-decoration:underline;text-underline-offset:3px}
+.text-toggle:hover{color:var(--content-1)}
+#pinLoginWrap{margin-top:20px}
+@media(max-width:809.98px){.client-key-row{gap:10px}.client-key-row button{width:100%}.key-actions{align-items:flex-end}.google-btn{width:100%}}
 @media(prefers-reduced-motion:reduce){.surface-button{transition:none}.surface-button .ink{transition:none}}

@@ -1,4 +1,4 @@
-import { DEFAULT_BASE_URL, json, error } from "../http.js";
+import { DEFAULT_BASE_URL, json, error, timingSafeEqual } from "../http.js";
 import { normalizeModelId } from "../providers/gemini.js";
 
 const LEASE_TTL_MS = 180_000;
@@ -186,8 +186,16 @@ class GatewayState {
     const now = Date.now();
     const ttlMs = Math.max(60_000, Math.min(7 * 24 * 60 * 60 * 1000, Number(body?.ttlMs) || SESSION_TTL_MS));
     const expiresAt = now + ttlMs;
-    const ipScope = `ip:${String(body?.ip || "unknown").slice(0, 64)}`;
-    this.sql.exec("DELETE FROM auth_attempts WHERE scope = ?", ipScope);
+    if (body?.ip) {
+      const ipScope = `ip:${String(body.ip).slice(0, 64)}`;
+      this.sql.exec("DELETE FROM auth_attempts WHERE scope = ?", ipScope);
+    }
+    if (typeof body?.user?.email === "string" && body.user.email.trim()) {
+      this.#setSetting("user_email", body.user.email.trim().slice(0, 200));
+    }
+    if (typeof body?.user?.name === "string" && body.user.name.trim()) {
+      this.#setSetting("user_name", body.user.name.trim().slice(0, 120));
+    }
     this.sql.exec("DELETE FROM admin_sessions WHERE expires_at <= ?", now);
     this.sql.exec(
       "INSERT INTO admin_sessions (token_hash, expires_at, created_at) VALUES (?, ?, ?)",
@@ -218,7 +226,35 @@ class GatewayState {
     return json({ ok: true });
   }
 
-  #handleChatPlan(body) {
+  async #verifyGatewayKeyHash(tokenHash) {
+    if (typeof tokenHash !== "string" || !/^[0-9a-f]{64}$/.test(tokenHash)) return false;
+    const expected = this.#getSetting("gateway_api_key_hash", "");
+    if (!expected || !/^[0-9a-f]{64}$/.test(expected)) return false;
+    return timingSafeEqual(tokenHash, expected);
+  }
+
+  async #handleVerifyApiKey(body) {
+    const valid = await this.#verifyGatewayKeyHash(body?.tokenHash);
+    return json({ valid });
+  }
+
+  #handleSetGatewayKey(body) {
+    const tokenHash = typeof body?.tokenHash === "string" ? body.tokenHash : "";
+    const encryptedKey = typeof body?.encryptedKey === "string" ? body.encryptedKey : "";
+    if (!/^[0-9a-f]{64}$/.test(tokenHash) || !encryptedKey.startsWith("v1.")) {
+      return error("Invalid gateway key payload.", "invalid_request_error", 400);
+    }
+    this.#setSetting("gateway_api_key_hash", tokenHash);
+    this.#setSetting("gateway_api_key_enc", encryptedKey);
+    return json({ saved: true });
+  }
+
+  async #handleChatPlan(body) {
+    if (body?.authTokenHash !== undefined && body?.authTokenHash !== null) {
+      if (!await this.#verifyGatewayKeyHash(body.authTokenHash)) {
+        return error("A valid API key is required.", "authentication_error", 401);
+      }
+    }
     const now = Date.now();
     this.#pruneExpired(now);
 
@@ -452,7 +488,17 @@ class GatewayState {
       }
     }
 
-    return json({ baseUrl, keys, modelCount, modelsUpdatedAt });
+    const email = this.#getSetting("user_email", "") || null;
+    const name = this.#getSetting("user_name", "") || null;
+    const encryptedGatewayKey = includeSecrets ? (this.#getSetting("gateway_api_key_enc", "") || "") : undefined;
+    return json({
+      baseUrl,
+      keys,
+      modelCount,
+      modelsUpdatedAt,
+      user: email ? { email, name } : null,
+      ...(includeSecrets ? { encryptedGatewayKey } : {}),
+    });
   }
 
   #handleSetBaseUrl(body) {
@@ -573,6 +619,7 @@ class GatewayState {
     if (method === "POST" && url.pathname === "/auth/session") return this.#handleCreateSession(body);
     if (method === "POST" && url.pathname === "/auth/verify") return this.#handleVerifySession(body);
     if (method === "DELETE" && url.pathname === "/auth/session") return this.#handleDeleteSession(body);
+    if (method === "POST" && url.pathname === "/auth/api-key") return this.#handleVerifyApiKey(body);
     if (method === "POST" && url.pathname === "/chat/plan") return this.#handleChatPlan(body);
     if (method === "POST" && url.pathname === "/chat/release") return this.#handleChatRelease(body);
     if (method === "POST" && url.pathname === "/keys/cooldown") return this.#handleCooldown(body);
@@ -585,6 +632,7 @@ class GatewayState {
       return this.#handleAdminState(url.searchParams.get("secrets") === "1");
     }
     if (method === "PUT" && url.pathname === "/admin/base-url") return this.#handleSetBaseUrl(body);
+    if (method === "PUT" && url.pathname === "/admin/gateway-key") return this.#handleSetGatewayKey(body);
     if (method === "POST" && url.pathname === "/admin/keys") return this.#handleAddKey(body);
     if (method === "POST" && url.pathname === "/admin/keys/import") return this.#handleImportKeys(body);
     if (method === "DELETE" && url.pathname === "/admin/keys") return this.#handleDeleteKey(body);
@@ -592,14 +640,15 @@ class GatewayState {
   }
 }
 
-function getStateStub(env) {
+function getStateStub(env, tenantId = "default") {
   if (!env?.GATEWAY_STATE) throw new Error("GATEWAY_STATE Durable Object binding is not configured");
-  const id = env.GATEWAY_STATE.idFromName("default");
+  const safeTenant = typeof tenantId === "string" && /^(default|u_[0-9a-f]{24})$/.test(tenantId) ? tenantId : "default";
+  const id = env.GATEWAY_STATE.idFromName(safeTenant);
   return env.GATEWAY_STATE.get(id);
 }
 
-async function stateRequest(env, path, { method = "GET", body } = {}) {
-  const stub = getStateStub(env);
+async function stateRequest(env, path, { method = "GET", body, tenantId = "default" } = {}) {
+  const stub = getStateStub(env, tenantId);
   const init = { method };
   if (body !== undefined) {
     init.headers = { "content-type": "application/json" };

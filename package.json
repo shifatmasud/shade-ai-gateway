@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "check": "node --check src/index.js && node --check src/http.js && node --check src/admin.js && node --check src/chat.js && node --check src/models.js && node --check src/providers/gemini.js && node --check src/state/gateway-state.js && node --check dashboard/public/app.js && node --test",
+    "check": "node --check src/index.js && node --check src/http.js && node --check src/auth.js && node --check src/admin.js && node --check src/chat.js && node --check src/models.js && node --check src/providers/gemini.js && node --check src/state/gateway-state.js && node --check dashboard/public/app.js && node --test",
     "build": "vite build"
   },
   "devDependencies": {

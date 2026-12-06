@@ -5,6 +5,7 @@ import worker, {
   GatewayState,
   validateBaseUrl,
   isQuotaFailure,
+  isBillingFailure,
   isAuthFailure,
   retryAfterSeconds,
   classifyUpstreamError,
@@ -20,32 +21,43 @@ const BASE = 'https://generativelanguage.googleapis.com/v1beta/openai';
 let originalFetch;
 let upstreamGenerateCalls;
 let upstreamMode;
+let lastUpstreamAuth;
 let lastUpstreamModel;
 let lastUpstreamBody;
 let dohCalls;
+let mockGoogleProfile;
 
 function createSqliteDoBinding() {
-  const db = new DatabaseSync(':memory:');
-  const sql = {
-    exec(query, ...params) {
-      if (params.length === 0 && query.includes(';')) {
-        db.exec(query);
-        const rows = [];
-        return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows[Symbol.iterator]() };
-      }
-      const stmt = db.prepare(query);
-      const isSelect = /^\s*(SELECT|PRAGMA|WITH)\b/i.test(query);
-      const rows = isSelect ? stmt.all(...params) : (stmt.run(...params), []);
-      return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows[Symbol.iterator]() };
-    },
-  };
-  let instance;
+  const tenants = new Map();
+  function getTenant(name) {
+    if (!tenants.has(name)) {
+      const db = new DatabaseSync(':memory:');
+      const sql = {
+        exec(query, ...params) {
+          if (params.length === 0 && query.includes(';')) {
+            db.exec(query);
+            const rows = [];
+            return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows[Symbol.iterator]() };
+          }
+          const stmt = db.prepare(query);
+          const isSelect = /^\s*(SELECT|PRAGMA|WITH)\b/i.test(query);
+          const rows = isSelect ? stmt.all(...params) : (stmt.run(...params), []);
+          return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows[Symbol.iterator]() };
+        },
+      };
+      const instance = new GatewayState({ storage: { sql } }, {});
+      tenants.set(name, { db, instance });
+    }
+    return tenants.get(name);
+  }
+  const defaultTenant = getTenant('default');
   return {
-    db,
+    db: defaultTenant.db,
+    tenants,
     binding: {
       idFromName(name) { return name; },
-      get() {
-        if (!instance) instance = new GatewayState({ storage: { sql } }, {});
+      get(name) {
+        const { instance } = getTenant(name);
         return {
           fetch(input, init) {
             return instance.fetch(new Request(input, init));
@@ -73,11 +85,13 @@ function makeEnv() {
   clearCachesForTests();
   upstreamGenerateCalls = 0;
   upstreamMode = 'rotate';
+  lastUpstreamAuth = null;
   lastUpstreamModel = null;
   lastUpstreamBody = null;
   dohCalls = 0;
+  mockGoogleProfile = { sub: 'google-sub-owner', email: 'owner@example.com', email_verified: true, name: 'Owner' };
 
-  const { db, binding } = createSqliteDoBinding();
+  const { db, tenants, binding } = createSqliteDoBinding();
 
   const fakeFetch = async (input, init = {}) => {
     const url = new URL(String(input));
@@ -113,17 +127,34 @@ function makeEnv() {
         ],
       });
     }
+    if (url.hostname === 'oauth2.googleapis.com' && url.pathname === '/token') {
+      const form = new URLSearchParams(String(init.body || ''));
+      assert.ok(form.get('code'));
+      assert.ok(form.get('code_verifier'));
+      return Response.json({ access_token: 'mock-google-access-token', token_type: 'Bearer' });
+    }
+    if (url.hostname === 'openidconnect.googleapis.com' && url.pathname === '/v1/userinfo') {
+      assert.equal(new Headers(init.headers).get('authorization'), 'Bearer mock-google-access-token');
+      return Response.json(mockGoogleProfile);
+    }
     if (url.hostname === 'generativelanguage.googleapis.com' && url.pathname === '/v1beta/openai/chat/completions') {
       upstreamGenerateCalls++;
       const sent = JSON.parse(init.body);
       lastUpstreamModel = sent.model;
       lastUpstreamBody = sent;
+      lastUpstreamAuth = new Headers(init.headers).get('authorization') || '';
       assert.match(new Headers(init.headers).get('authorization') || '', /^Bearer google-test-secret-/);
 
       if (upstreamMode === 'rotate' && upstreamGenerateCalls === 1) {
         return new Response(JSON.stringify({ error: { message: 'RESOURCE_EXHAUSTED rate limit' } }), {
           status: 429,
           headers: { 'retry-after': '60', 'content-type': 'application/json' },
+        });
+      }
+      if (upstreamMode === 'billing-first' && upstreamGenerateCalls === 1) {
+        return new Response(JSON.stringify({ error: { message: 'Billing account is closed or spending limit exceeded.' } }), {
+          status: 402,
+          headers: { 'content-type': 'application/json' },
         });
       }
       if (upstreamMode === 'revoked-first' && upstreamGenerateCalls === 1) {
@@ -194,6 +225,7 @@ function makeEnv() {
   globalThis.fetch = fakeFetch;
   return {
     db,
+    tenants,
     env: {
       ADMIN_PIN: PIN,
       GATEWAY_API_KEY: CLIENT_KEY,
@@ -201,6 +233,7 @@ function makeEnv() {
       GATEWAY_STATE: binding,
       PROVIDER_TIMEOUT_MS: '5000',
       ALLOWED_ORIGINS: '*',
+      OWNER_EMAIL: 'owner@example.com',
     },
   };
 }
@@ -222,11 +255,35 @@ async function loginAsAdmin(env, ctx) {
   const res = await worker.fetch(request('/admin/login', { method: 'POST', body: { pin: PIN } }), env, ctx);
   assert.equal(res.status, 200);
   const setCookie = res.headers.get('set-cookie') || '';
-  assert.match(setCookie, /shade_session=[0-9a-f]{64}/);
+  assert.match(setCookie, /shade_session=default\.[0-9a-f]{64}/);
   assert.match(setCookie, /HttpOnly/i);
-  assert.match(setCookie, /SameSite=Strict/i);
+  assert.match(setCookie, /SameSite=Lax/i);
   assert.match(setCookie, /Secure/i);
   return setCookie.split(';')[0];
+}
+
+async function loginWithGoogle(env, ctx, profile) {
+  mockGoogleProfile = profile;
+  const start = await worker.fetch(request('/auth/google'), env, ctx);
+  assert.equal(start.status, 302);
+  const authUrl = new URL(start.headers.get('location'));
+  assert.equal(authUrl.origin, 'https://accounts.google.com');
+  assert.equal(authUrl.searchParams.get('code_challenge_method'), 'S256');
+  const state = authUrl.searchParams.get('state');
+  const oauthCookie = (start.headers.get('set-cookie') || '').split(';')[0];
+  assert.match(oauthCookie, /^shade_oauth=v1\./);
+
+  const callback = await worker.fetch(
+    request(`/auth/google/callback?code=mock-code&state=${encodeURIComponent(state)}`, { cookie: oauthCookie }),
+    env,
+    ctx,
+  );
+  assert.equal(callback.status, 302);
+  assert.equal(callback.headers.get('location'), '/');
+  const cookies = callback.headers.getSetCookie ? callback.headers.getSetCookie() : [callback.headers.get('set-cookie') || ''];
+  const sessionCookie = cookies.find(c => c.startsWith('shade_session='));
+  assert.ok(sessionCookie, 'expected shade_session cookie from OAuth callback');
+  return sessionCookie.split(';')[0];
 }
 
 afterEach(() => { if (originalFetch) globalThis.fetch = originalFetch; });
@@ -260,11 +317,15 @@ test('error classification separates quota cooldown, auth quarantine, and passth
   assert.equal(isQuotaFailure(429, ''), true);
   assert.equal(isQuotaFailure(403, 'RESOURCE_EXHAUSTED: quota exceeded'), true);
   assert.equal(isQuotaFailure(403, 'permission denied'), false);
+  assert.equal(isBillingFailure(402, ''), true);
+  assert.equal(isBillingFailure(403, 'Your billing account has insufficient credits'), true);
+  assert.equal(isBillingFailure(403, 'permission denied'), false);
   assert.equal(isAuthFailure(401, 'unauthorized'), true);
   assert.equal(isAuthFailure(403, 'API key expired'), true);
   assert.equal(isAuthFailure(403, 'RESOURCE_EXHAUSTED: quota exceeded'), false);
   assert.equal(retryAfterSeconds('120'), 120);
   assert.equal(classifyUpstreamError(429, '', new Headers({ 'retry-after': '90' })).action, 'cooldown');
+  assert.equal(classifyUpstreamError(402, 'credit balance depleted', new Headers()).reason, 'billing_exhausted');
   assert.equal(classifyUpstreamError(401, 'invalid key', new Headers()).action, 'quarantine');
   assert.equal(classifyUpstreamError(500, 'internal error', new Headers()).action, 'passthrough');
 });
@@ -567,4 +628,174 @@ test('authenticated encrypted key import verifies ciphertexts and stays idempote
   const dupData = await dupRes.json();
   assert.equal(dupData.imported, 0);
   assert.equal(dupData.total, 1);
+});
+
+test('billing exhaustion (402) quarantines the whole key and auto-rotates to a fresh key', async () => {
+  originalFetch = globalThis.fetch;
+  const { env } = makeEnv();
+  const ctx = makeCtx();
+  const cookie = await loginAsAdmin(env, ctx);
+
+  for (const key of ['google-test-secret-depleted', 'google-test-secret-fresh']) {
+    await worker.fetch(request('/admin/keys', { method: 'POST', cookie, body: { apiKey: key } }), env, ctx);
+  }
+
+  upstreamMode = 'billing-first';
+  const res = await worker.fetch(request('/v1/chat/completions', {
+    method: 'POST',
+    clientAuth: true,
+    body: { model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hello' }] },
+  }), env, ctx);
+  assert.equal(res.status, 200);
+  assert.equal(upstreamGenerateCalls, 2);
+
+  const settings = await (await worker.fetch(request('/admin/settings', { cookie }), env, ctx)).json();
+  const quarantined = settings.keys.find(k => k.status === 'quarantined');
+  assert.ok(quarantined);
+  assert.equal(quarantined.quarantineReason, 'billing_exhausted');
+});
+
+test('Google OAuth BYOK isolates tenants, preserves owner default workspace, and supports key rotation', async () => {
+  originalFetch = globalThis.fetch;
+  const { env } = makeEnv();
+  env.GOOGLE_CLIENT_ID = 'mock-google-client-id.apps.googleusercontent.com';
+  env.GOOGLE_CLIENT_SECRET = 'mock-google-client-secret';
+  const ctx = makeCtx();
+
+  const cfg = await (await worker.fetch(request('/auth/config'), env, ctx)).json();
+  assert.equal(cfg.googleEnabled, true);
+  assert.equal(cfg.pinEnabled, true);
+  assert.equal(cfg.multiTenant, true);
+
+  // Owner adds a key via PIN login to default DO.
+  const pinCookie = await loginAsAdmin(env, ctx);
+  await worker.fetch(request('/admin/keys', { method: 'POST', cookie: pinCookie, body: { apiKey: 'google-test-secret-owner' } }), env, ctx);
+
+  // Owner signs in via Google -> maps to default DO and sees the existing key & GATEWAY_API_KEY.
+  const ownerGoogleCookie = await loginWithGoogle(env, ctx, {
+    sub: 'sub-owner-123',
+    email: 'owner@example.com',
+    email_verified: true,
+    name: 'Shifat',
+  });
+  const ownerSettings = await (await worker.fetch(request('/admin/settings', { cookie: ownerGoogleCookie }), env, ctx)).json();
+  assert.equal(ownerSettings.tenantId, 'default');
+  assert.equal(ownerSettings.keys.length, 1);
+  assert.equal(ownerSettings.clientApiKey, CLIENT_KEY);
+  assert.equal(ownerSettings.canRotateClientKey, false);
+  assert.equal(ownerSettings.user.email, 'owner@example.com');
+
+  // User A signs in with Google -> gets isolated DO + auto-generated sk-shade-u_... key, zero access to owner keys.
+  const aliceCookie = await loginWithGoogle(env, ctx, {
+    sub: 'sub-alice-999',
+    email: 'alice@example.com',
+    email_verified: true,
+    name: 'Alice',
+  });
+  const aliceSettings = await (await worker.fetch(request('/admin/settings', { cookie: aliceCookie }), env, ctx)).json();
+  assert.match(aliceSettings.tenantId, /^u_[0-9a-f]{24}$/);
+  assert.equal(aliceSettings.keys.length, 0);
+  assert.match(aliceSettings.clientApiKey, /^sk-shade-u_[0-9a-f]{24}\.[0-9a-f]{48}$/);
+  assert.equal(aliceSettings.canRotateClientKey, true);
+
+  // Alice adds her own Gemini key.
+  await worker.fetch(request('/admin/keys', { method: 'POST', cookie: aliceCookie, body: { apiKey: 'google-test-secret-alice' } }), env, ctx);
+
+  // User B signs in -> isolated from both Owner and Alice.
+  const bobCookie = await loginWithGoogle(env, ctx, {
+    sub: 'sub-bob-777',
+    email: 'bob@example.com',
+    email_verified: true,
+    name: 'Bob',
+  });
+  const bobSettings = await (await worker.fetch(request('/admin/settings', { cookie: bobCookie }), env, ctx)).json();
+  assert.notEqual(bobSettings.tenantId, aliceSettings.tenantId);
+  assert.equal(bobSettings.keys.length, 0);
+
+  // Alice's personal gateway key routes /v1/models and /v1/chat/completions strictly to Alice's Gemini key!
+  const aliceModels = await worker.fetch(
+    new Request('https://gateway.test/v1/models', { headers: { Authorization: `Bearer ${aliceSettings.clientApiKey}` } }),
+    env,
+    ctx,
+  );
+  assert.equal(aliceModels.status, 200);
+
+  upstreamMode = 'success';
+  const aliceChat = await worker.fetch(
+    new Request('https://gateway.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceSettings.clientApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(aliceChat.status, 200);
+  assert.equal(lastUpstreamAuth, 'Bearer google-test-secret-alice');
+
+  // Bob's key cannot use Alice's pool (Bob has 0 keys -> 503).
+  const bobChat = await worker.fetch(
+    new Request('https://gateway.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bobSettings.clientApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(bobChat.status, 503);
+
+  // Alice regenerates her gateway key -> old key immediately returns 401, new key returns 200.
+  const rotateRes = await worker.fetch(request('/admin/gateway-key/rotate', { method: 'POST', cookie: aliceCookie }), env, ctx);
+  assert.equal(rotateRes.status, 200);
+  const { clientApiKey: newAliceKey } = await rotateRes.json();
+  assert.notEqual(newAliceKey, aliceSettings.clientApiKey);
+
+  const oldKeyRes = await worker.fetch(
+    new Request('https://gateway.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceSettings.clientApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(oldKeyRes.status, 401);
+
+  const newKeyRes = await worker.fetch(
+    new Request('https://gateway.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${newAliceKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(newKeyRes.status, 200);
+});
+
+test('Google OAuth rejects tampered state and respects optional ALLOWED_EMAILS allowlist', async () => {
+  originalFetch = globalThis.fetch;
+  const { env } = makeEnv();
+  env.GOOGLE_CLIENT_ID = 'mock-google-client-id.apps.googleusercontent.com';
+  env.GOOGLE_CLIENT_SECRET = 'mock-google-client-secret';
+  env.ALLOWED_EMAILS = 'invited@example.com';
+  const ctx = makeCtx();
+
+  const badState = await worker.fetch(request('/auth/google/callback?code=abc&state=tampered'), env, ctx);
+  assert.equal(badState.status, 302);
+  assert.equal(badState.headers.get('location'), '/?auth_error=invalid_state');
+
+  // Non-allowlisted user is rejected.
+  mockGoogleProfile = { sub: 'sub-stranger', email: 'stranger@example.com', email_verified: true, name: 'Stranger' };
+  const start = await worker.fetch(request('/auth/google'), env, ctx);
+  const state = new URL(start.headers.get('location')).searchParams.get('state');
+  const oauthCookie = (start.headers.get('set-cookie') || '').split(';')[0];
+  const denied = await worker.fetch(
+    request(`/auth/google/callback?code=mock-code&state=${encodeURIComponent(state)}`, { cookie: oauthCookie }),
+    env,
+    ctx,
+  );
+  assert.equal(denied.status, 302);
+  assert.equal(denied.headers.get('location'), '/?auth_error=not_allowed');
 });

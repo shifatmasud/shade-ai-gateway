@@ -4,8 +4,8 @@ import { stateRequest } from "./state/gateway-state.js";
 
 const MODEL_CATALOG_TTL_MS = 30 * 60 * 1000;
 
-async function refreshModelCatalog(env) {
-  const state = await stateRequest(env, "/admin/state?secrets=1");
+async function refreshModelCatalog(env, tenantId = "default") {
+  const state = await stateRequest(env, "/admin/state?secrets=1", { tenantId });
   if (!state.ok) return null;
   const { baseUrl, keys } = state.data;
   if (!Array.isArray(keys) || !keys.length) return [];
@@ -28,6 +28,7 @@ async function refreshModelCatalog(env) {
       await stateRequest(env, "/models", {
         method: "PUT",
         body: { baseUrl, data: discovered },
+        tenantId,
       });
       return discovered;
     }
@@ -35,20 +36,33 @@ async function refreshModelCatalog(env) {
   return [];
 }
 
-async function handleModels(request, env, ctx) {
+async function handleModels(request, env, ctx, { tenantId = "default", authTokenHash = null } = {}) {
   try {
-    const cached = await stateRequest(env, "/models");
+    if (authTokenHash) {
+      const verified = await stateRequest(env, "/auth/api-key", {
+        method: "POST",
+        body: { tokenHash: authTokenHash },
+        tenantId,
+      });
+      if (!verified.ok) return error("Model registry unavailable.", "service_unavailable", 503);
+      if (!verified.data?.valid) {
+        return error("A valid API key is required.", "authentication_error", 401, {
+          "www-authenticate": "Bearer",
+        });
+      }
+    }
+    const cached = await stateRequest(env, "/models", { tenantId });
     if (!cached.ok) return error("Model registry unavailable.", "service_unavailable", 503);
 
     const { data, updatedAt } = cached.data;
     if (Array.isArray(data) && data.length) {
       if (Date.now() - Number(updatedAt || 0) > MODEL_CATALOG_TTL_MS) {
-        schedule(ctx, refreshModelCatalog(env));
+        schedule(ctx, refreshModelCatalog(env, tenantId));
       }
       return json({ object: "list", data });
     }
 
-    const refreshed = await refreshModelCatalog(env);
+    const refreshed = await refreshModelCatalog(env, tenantId);
     return json({ object: "list", data: Array.isArray(refreshed) ? refreshed : [] });
   } catch {
     return error("Model registry unavailable.", "service_unavailable", 503);
